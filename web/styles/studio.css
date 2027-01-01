@@ -237,7 +237,21 @@ button, select, input[type="range"], input[type="checkbox"] { cursor: pointer; }
   display: flex; flex-direction: column; gap: 18px;
 }
 
-.tr-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.tr-command-bar {
+  position: sticky;
+  top: var(--topbar-h, 58px);
+  z-index: 30;
+  transition: box-shadow var(--t-ui) var(--ease-out), border-color var(--t-ui) ease, border-radius var(--t-ui) ease;
+}
+.tr-command-bar.is-stuck {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  border-top-color: transparent;
+  box-shadow: var(--shadow-popover);
+  border-color: var(--line-strong);
+}
+
+.tr-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; flex-wrap: wrap; }
 .tr-lang-bar { display: inline-flex; align-items: center; gap: 8px; }
 .lang-chip {
   padding: 5px 11px; border-radius: var(--r-pill); font-size: 12.5px; font-weight: 700;
@@ -254,7 +268,13 @@ button, select, input[type="range"], input[type="checkbox"] { cursor: pointer; }
   gap: 18px;
   align-items: start;
 }
-.tr-side-rail { display: flex; flex-direction: column; gap: 16px; position: sticky; top: 76px; }
+.tr-side-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  position: sticky;
+  top: calc(var(--topbar-h, 58px) + var(--cmdbar-h, 96px) + 14px);
+}
 .tr-cues-panel { min-width: 0; }
 
 .tr-dropzone {
@@ -317,7 +337,8 @@ button, select, input[type="range"], input[type="checkbox"] { cursor: pointer; }
 .tr-cue-list {
   position: relative; display: flex; flex-direction: column;
   border-top: 1px solid var(--line);
-  max-height: calc(100vh - 260px);
+  max-height: calc(100vh - var(--topbar-h, 58px) - var(--cmdbar-h, 96px) - 180px);
+  min-height: 360px;
   overflow-y: auto; scroll-behavior: smooth;
 }
 .tr-cue-row {
@@ -505,6 +526,7 @@ button, select, input[type="range"], input[type="checkbox"] { cursor: pointer; }
 @media (max-width: 760px) {
   .topbar { padding: 8px 12px; }
   .project-title-input { min-width: 110px; max-width: 170px; }
+  .tr-command-bar { position: static; box-shadow: none; }
   .tr-cue-inputs, .tr-text-grid { grid-template-columns: 1fr; }
   .translate-shell { padding: 14px; }
   .tr-search-input { width: 100%; }

@@ -89,6 +89,38 @@ function markTranslationDirty() {
   }, 600);
 }
 
+let stickyObserver = null;
+
+function syncStickyOffsets() {
+  const topbar = document.querySelector(".topbar");
+  const cmdBar = document.getElementById("trCommandBar");
+  const topH = topbar ? Math.round(topbar.getBoundingClientRect().height) : 58;
+  const cmdH = cmdBar ? Math.round(cmdBar.getBoundingClientRect().height) : 96;
+  document.documentElement.style.setProperty("--topbar-h", `${topH}px`);
+  document.documentElement.style.setProperty("--cmdbar-h", `${cmdH}px`);
+  if (cmdBar) {
+    cmdBar.classList.toggle("is-stuck", window.scrollY > 10);
+  }
+}
+
+function observeStickyBars() {
+  if (stickyObserver) stickyObserver.disconnect();
+  if (typeof ResizeObserver !== "undefined") {
+    stickyObserver = new ResizeObserver(syncStickyOffsets);
+    const topbar = document.querySelector(".topbar");
+    const cmdBar = document.getElementById("trCommandBar");
+    if (topbar) stickyObserver.observe(topbar);
+    if (cmdBar) stickyObserver.observe(cmdBar);
+  }
+  syncStickyOffsets();
+}
+
+window.addEventListener("scroll", () => {
+  const cmdBar = document.getElementById("trCommandBar");
+  if (cmdBar) cmdBar.classList.toggle("is-stuck", window.scrollY > 10);
+}, { passive: true });
+window.addEventListener("resize", syncStickyOffsets, { passive: true });
+
 function rerender() {
   titleInput.value = state.translation?.title || "";
   updateUndoButtons();
@@ -106,6 +138,7 @@ function rerender() {
     openSettings: (tab) => settingsDrawer.open(tab),
   };
   renderTranslateWorkspace(translateShell, trCtx);
+  observeStickyBars();
 }
 
 async function refreshStatus() {

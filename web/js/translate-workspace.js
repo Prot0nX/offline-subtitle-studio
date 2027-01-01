@@ -209,8 +209,8 @@ export function renderTranslateWorkspace(container, ctx) {
 
   container.innerHTML = `
     <div class="translate-container">
-      <!-- TOP COMMAND BAR -->
-      <section class="section">
+      <!-- STICKY TOP COMMAND BAR -->
+      <section class="section tr-command-bar" id="trCommandBar">
         <div class="tr-toolbar">
           <div class="segmented" role="tablist" aria-label="نوع ورودی ترجمه">
             <button type="button" class="seg-btn ${itype === "media" ? "active" : ""}" data-tr-input="media">
