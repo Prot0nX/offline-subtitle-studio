@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from server.languages import best_asr_model_for_lang, default_target_for, normalize_lang_code
+
 # ===== CONFIGURATION =====
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 
@@ -31,10 +33,10 @@ def new_translation_dict(
     now = _utc_now_iso()
     tid = f"tr_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     itype = input_type if input_type in ("media", "subtitle", "text") else "media"
-    src = "fa" if source_lang == "fa" else "en"
-    tgt = "en" if src == "fa" else ("fa" if target_lang != "en" else "en")
+    src = normalize_lang_code(source_lang, default="en")
+    tgt = normalize_lang_code(target_lang, default=default_target_for(src))
     if src == tgt:
-        tgt = "fa" if src == "en" else "en"
+        tgt = default_target_for(src)
 
     return {
         "id": tid,
@@ -42,7 +44,7 @@ def new_translation_dict(
         "inputType": itype,
         "sourceLang": src,
         "targetLang": tgt,
-        "asrModel": "en-fa" if src == "en" else "fa",
+        "asrModel": best_asr_model_for_lang(src) or "",
         "beam": 4,
         "tone": "neutral",
         "preserveHtml": True,
@@ -56,6 +58,10 @@ def new_translation_dict(
             "width": 0,
             "height": 0,
             "cleaned": False,
+            "detectedLang": "",
+            "detectedConfidence": 0.0,
+            "detectedPercent": 0,
+            "detectedTop": [],
         },
         "subtitleMeta": {
             "filename": "",

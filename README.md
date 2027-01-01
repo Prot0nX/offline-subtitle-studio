@@ -8,8 +8,9 @@
 
 ## قابلیت‌های کلیدی
 
-- **ترجمه ۱۰۰٪ آفلاین انگلیسی ⇄ فارسی (`TinyTranslate`)**: موتور بومی Rust مبتنی بر [dkaraush/tinytranslate](https://github.com/dkaraush/tinytranslate) با پشتیبانی از Beam Search، انتخاب لحن (عادی، رسمی، محاوره‌ای)، حفظ تگ‌های HTML و **واژه‌نامه اختصاصی (Glossary Brand-Locking)** برای جلوگیری از ترجمه اشتباه نام برندها.
-- **تبدیل آفلاین صوت و ویدیو به زیرنویس (`TinyASR`)**: استخراج گفتار به متن با زمان‌بندی دقیق کلمه‌به‌کلمه مبتنی بر [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) و `Silero VAD` برای مدل‌های فارسی (`fa`) و دوزبانه (`en-fa`).
+- **ترجمه ۱۰۰٪ آفلاین برای ۸۲ زبان (`TinyTranslate`)**: موتور بومی Rust مبتنی بر [dkaraush/tinytranslate](https://github.com/dkaraush/tinytranslate) با پشتیبانی از انتخاب آزاد هر جفت زبان (`مبدأ ⇄ مقصد` مانند آلمانی، عربی، ترکی، فرانسوی، اسپانیایی، روسی، چینی، ژاپنی، کره‌ای و فارسی)، Beam Search، انتخاب لحن، حفظ تگ‌های HTML و **واژه‌نامه اختصاصی (Glossary Brand-Locking)**.
+- **تشخیص خودکار و هوشمند زبان کلیپ، فیلم یا صوت (`TinyLID`)**: مدل عصبی فوق‌سبک **۳.۸ مگابایتی** مبتنی بر انکودر Whisper-tiny به همراه `Silero VAD` (حذف خودکار موسیقی و سکوت) که بلافاصله پس از بارگذاری ویدیو یا صوت، زبان گفتار را با درصد اطمینان و ۳ گزینه برتر تشخیص می‌دهد و در صورت نبود مدل آن زبان، دکمه نصب یک‌کلیک ارائه می‌کند.
+- **مدیریت کامل ۸۲ زبان و ۳۸ مدل گفتار (`TinyASR`)**: تب اختصاصی **«زبان‌ها و مدل‌ها»** با جستجو، فیلتر زبان‌های پرکاربرد/نصب‌شده، نصب یک‌کلیک هم‌زمان «مدل ترجمه (~۱۸MB) + مدل گفتار ASR (~۳۲MB)» و حذف تکی هر زبان برای آزادسازی فضای دیسک.
 - **ورودی‌های حرفه‌ای تا ۴ گیگابایت**:
   - بارگذاری استریمی فایل‌های ویدیویی و صوتی (`MP4`, `MKV`, `MOV`, `WEBM`, `MP3`, `WAV`, `M4A`, `OGG`, `FLAC`) بدون اشغال RAM.
   - دریافت مستقیم ویدیو و زیرنویس از لینک **YouTube** و آدرس‌های عمومی با `yt-dlp`.
@@ -43,7 +44,7 @@
 
 1. **بررسی و ساخت خودکار محیط مجازی (`.venv`)**: در صورت وجود `uv` از آن استفاده می‌کند و در غیر این صورت از `python -m venv` کمک می‌گیرد؛ اثر انگشت فایل `pyproject.toml` را ذخیره می‌کند تا در اجراهای بعدی بدون معطلی بالا بیاید.
 2. **ساخت خودکار باینری‌های بومی Rust**: اگر `tinytranslate-cli` یا `tinyasr-cli` ساخته نشده باشند، به‌صورت خودکار سورس آن‌ها را دریافت و در حالت `Release` کامپایل می‌کند.
-3. **بررسی و دانلود خودکار مدل‌های آفلاین**: در اولین اجرا، بسته‌های `TinyTranslate (en ⇄ fa)` و `TinyASR (fa, en-fa)` را به‌طور خودکار در پوشه `data/models/` آماده می‌کند و در اجراهای بعدی بلافاصله عبور می‌کند.
+3. **بررسی و دانلود خودکار مدل‌های آفلاین**: در اولین اجرا، بسته‌های پایه `TinyTranslate (en ⇄ fa)`، `TinyASR (fa, en-fa)` و موتور تشخیص زبان صوتی `TinyLID (3.8MB)` را به‌طور خودکار در پوشه `data/models/` آماده می‌کند و در اجراهای بعدی بلافاصله عبور می‌کند. سایر ۸۰ زبان نیز با یک کلیک از داخل پنل وب قابل نصب و حذف هستند.
 4. **انتخاب هوشمند پورت آزاد و باز کردن مرورگر**: سرور را روی پورت `7875` اجرا می‌کند و اگر این پورت اشغال باشد، به‌صورت خودکار نزدیک‌ترین پورت آزاد (`7876..7895`) را انتخاب و آدرس آن را نمایش می‌دهد.
 
 ### ویندوز (Windows)
@@ -182,7 +183,8 @@ offline-subtitle-studio/
 │   └── build_native.sh           # Linux/macOS Rust CLI builder
 ├── server/
 │   ├── app.py                    # Local HTTP + SSE server (default port 7875)
-│   ├── translation_service.py    # ASR, translation, subtitling & dubbing service
+│   ├── languages.py              # Unified 82-language + 38-ASR catalog & text LID
+│   ├── translation_service.py    # ASR, LID, translation, subtitling & dubbing service
 │   ├── translations_store.py     # Atomic session store & media cleanup
 │   ├── tinytranslate_bridge.py   # Native tinytranslate-cli bridge & model downloader
 │   ├── tinyasr_bridge.py         # Native tinyasr-cli bridge & 16kHz WAV converter

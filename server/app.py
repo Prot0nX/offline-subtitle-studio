@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from server.ffmpeg_util import find_ffmpeg_exe
 from server.jobs import JobManager
+from server.languages import default_target_for, normalize_lang_code
 from server.pokka_bridge import PokkaBridge
 from server.settings_store import SettingsStore
 from server.subtitles import detect_language
@@ -250,6 +251,10 @@ def _make_handler(ctx: StudioContext):
                 self._send_json(get_translate_status(ctx.root_dir))
                 return
 
+            if path == "/api/languages":
+                self._send_json(ctx.translator.get_language_catalog())
+                return
+
             if path == "/api/translations":
                 self._send_json({"sessions": ctx.translations.list_sessions()})
                 return
@@ -293,6 +298,13 @@ def _make_handler(ctx: StudioContext):
                         ctx.pokka.reload_pokka_dir(saved["pokkaDir"])
                     self._send_json({"settings": ctx.settings.public_view(), "pokka": ctx.pokka.status()})
                     return
+                if path.startswith("/api/languages/"):
+                    lang_code = path[len("/api/languages/") :].strip("/")
+                    qs = parse_qs(urlparse(self.path).query)
+                    kind = (qs.get("kind") or ["all"])[0]
+                    res = ctx.translator.delete_language_packs(lang_code, kind=kind)
+                    self._send_json(res)
+                    return
                 if path.startswith("/api/translations/"):
                     tid = path[len("/api/translations/") :].strip("/")
                     payload = self._read_json()
@@ -306,6 +318,13 @@ def _make_handler(ctx: StudioContext):
         def do_DELETE(self) -> None:
             path = unquote(urlparse(self.path).path)
             try:
+                if path.startswith("/api/languages/"):
+                    lang_code = path[len("/api/languages/") :].strip("/")
+                    qs = parse_qs(urlparse(self.path).query)
+                    kind = (qs.get("kind") or ["all"])[0]
+                    res = ctx.translator.delete_language_packs(lang_code, kind=kind)
+                    self._send_json(res)
+                    return
                 if path.startswith("/api/translations/"):
                     tid = path[len("/api/translations/") :].strip("/")
                     ok = ctx.translations.delete(tid)
@@ -366,16 +385,37 @@ def _make_handler(ctx: StudioContext):
                     self._send_json({"jobId": jid})
                     return
 
+                if path == "/api/languages/install":
+                    p = self._read_json()
+                    langs = p.get("langs") or []
+                    inc_tr = bool(p.get("includeTranslate", True))
+                    inc_asr = bool(p.get("includeAsr", True))
+                    inc_lid = bool(p.get("includeLid", False))
+
+                    def _run_lang_install(emit: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+                        return ctx.translator.install_language_packs(
+                            langs=langs,
+                            include_translate=inc_tr,
+                            include_asr=inc_asr,
+                            include_lid=inc_lid,
+                            emit=emit,
+                            cancel_ev=cancel_ev,
+                        )
+
+                    jid = ctx.jobs.submit("language_install", _run_lang_install)
+                    self._send_json({"jobId": jid})
+                    return
+
                 if path == "/api/translate/detect":
                     p = self._read_json()
-                    lang = detect_language(str(p.get("text", "")))
-                    self._send_json({"sourceLang": lang, "targetLang": "en" if lang == "fa" else "fa"})
+                    lang = normalize_lang_code(detect_language(str(p.get("text", ""))), default="en")
+                    self._send_json({"sourceLang": lang, "targetLang": default_target_for(lang)})
                     return
 
                 if path == "/api/translate/text":
                     p = self._read_json()
-                    src = str(p.get("src") or "en").lower()
-                    tgt = str(p.get("tgt") or ("en" if src == "fa" else "fa")).lower()
+                    src = normalize_lang_code(str(p.get("src") or "en"), default="en")
+                    tgt = normalize_lang_code(str(p.get("tgt") or default_target_for(src)), default=default_target_for(src))
                     st = get_translate_status(ctx.root_dir)
                     if not (st.get("pair_ready") or {}).get(f"{src}->{tgt}", False):
                         self._send_json(
@@ -406,6 +446,13 @@ def _make_handler(ctx: StudioContext):
                     self._send_json(created)
                     return
 
+                if path.startswith("/api/languages/"):
+                    lang_code = path[len("/api/languages/") :].strip("/")
+                    qs = parse_qs(urlparse(self.path).query)
+                    kind = (qs.get("kind") or ["all"])[0]
+                    res = ctx.translator.delete_language_packs(lang_code, kind=kind)
+                    self._send_json(res)
+                    return
                 if path.startswith("/api/translations/"):
                     rest = path[len("/api/translations/") :].strip("/")
                     parts = rest.split("/", 1)
@@ -445,6 +492,22 @@ def _make_handler(ctx: StudioContext):
                             self._send_json({"error": str(exc)}, status=404)
                         except ValueError as exc:
                             self._send_json({"error": str(exc), "code": "INVALID_SUBTITLE"}, status=400)
+                        return
+
+                    if action == "detect-language":
+                        if ctx.translations.get(tid) is None:
+                            self._send_json({"error": "جلسه ترجمه پیدا نشد"}, status=404)
+                            return
+                        auto_apply = bool(p.get("autoApply", True))
+
+                        def _run_detect(emit: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+                            emit({"stage": "در حال تشخیص هوشمند زبان گفتار با TinyLID...", "progress": 30})
+                            out = ctx.translator.detect_media_language(tid, auto_apply=auto_apply)
+                            emit({"stage": "تشخیص زبان انجام شد", "progress": 100})
+                            return out
+
+                        jid = ctx.jobs.submit("detect_lang", _run_detect)
+                        self._send_json({"jobId": jid})
                         return
 
                     if action == "extract-and-translate":

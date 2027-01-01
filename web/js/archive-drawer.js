@@ -5,9 +5,10 @@ function esc(s) {
   return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function fmtLangPair(src, tgt) {
-  const map = { en: "انگلیسی", fa: "فارسی" };
-  return `${map[src] || src} به ${map[tgt] || tgt}`;
+function fmtLangPair(src, tgt, catalog) {
+  const byCode = new Map(((catalog && catalog.languages) || []).map((l) => [l.code, l.faName]));
+  const nameOf = (c) => byCode.get(c) || ({ en: "انگلیسی", fa: "فارسی" }[c] || String(c || "").toUpperCase());
+  return `${nameOf(src)} به ${nameOf(tgt)}`;
 }
 
 function fmtInputType(t) {
@@ -54,7 +55,7 @@ export class ArchiveDrawer {
               <div style="font-weight:700;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.title)}</div>
               <div style="font-size:11.5px;color:var(--ink-3);display:flex;gap:6px;flex-wrap:wrap;">
                 <span>${fmtInputType(s.inputType)}</span>
-                <span>· ${fmtLangPair(s.sourceLang, s.targetLang)}</span>
+                <span>· ${fmtLangPair(s.sourceLang, s.targetLang, this.handlers.getCatalog?.())}</span>
                 ${s.cuesCount ? `<span>· ${s.translatedCount}/${s.cuesCount} خط</span>` : ""}
                 ${s.hasRawMedia && s.mediaSizeMb ? `<span class="mono">· ${s.mediaSizeMb} MB</span>` : ""}
               </div>

@@ -9,6 +9,7 @@ const state = {
   translation: null,
   status: null,
   ttsInfo: null,
+  catalog: null,
   saveTimer: null,
 };
 
@@ -95,41 +96,45 @@ function rerender() {
     get translation() { return state.translation; },
     get status() { return state.status; },
     get ttsInfo() { return state.ttsInfo; },
+    get catalog() { return state.catalog; },
     toast,
     markTranslationDirty,
     saveTranslationNow,
     pushTranslationUndo,
     rerender,
-    installTranslateModels,
-    installAsrModels,
+    refreshCatalog: refreshAllMeta,
     openSettings: (tab) => settingsDrawer.open(tab),
   };
   renderTranslateWorkspace(translateShell, trCtx);
 }
 
 async function refreshStatus() {
-  state.status = await apiJson("/api/status");
+  const [st, cat] = await Promise.all([apiJson("/api/status"), apiJson("/api/languages")]);
+  state.status = st;
+  state.catalog = cat;
 
   const asr = state.status.tinyasr || {};
   const dot = document.getElementById("asrDot");
   const lbl = document.getElementById("asrStatusLabel");
+  const asrCnt = (asr.installed_models || []).length;
   if (asr.models_ready) {
     dot.className = "dot ok";
-    lbl.textContent = `TinyASR (${(asr.installed_models || []).join(", ")})`;
+    lbl.textContent = `TinyASR (${asrCnt} مدل${asr.lid_ready ? " · LID" : ""})`;
   } else {
     dot.className = "dot warn";
-    lbl.textContent = "نصب TinyASR";
+    lbl.textContent = "مدیریت TinyASR";
   }
 
   const tr = state.status.tinytranslate || {};
   const trDot = document.getElementById("translateDot");
   const trLbl = document.getElementById("translateStatusLabel");
+  const trCnt = (tr.installed_langs || []).length;
   if (tr.models_ready) {
     trDot.className = "dot ok";
-    trLbl.textContent = "TinyTranslate (en ⇄ fa)";
+    trLbl.textContent = `زبان‌ها (${trCnt} نصب‌شده)`;
   } else {
     trDot.className = "dot warn";
-    trLbl.textContent = tr.binary_ready ? "نصب TinyTranslate" : "TinyTranslate (نیاز به ساخت)";
+    trLbl.textContent = tr.binary_ready ? "نصب مدل زبان" : "TinyTranslate (نیاز به ساخت)";
   }
 }
 
@@ -137,42 +142,8 @@ async function refreshTtsInfo() {
   state.ttsInfo = await apiJson("/api/tts/info");
 }
 
-async function installAsrModels() {
-  if (state.status?.tinyasr?.models_ready) {
-    toast(`مدل‌های آفلاین TinyASR آماده هستند: ${(state.status.tinyasr.installed_models || []).join(" و ")}`, "ok");
-    return;
-  }
-  try {
-    toast("شروع دانلود مدل‌های TinyASR (fa و en-fa)...", "");
-    const { jobId } = await apiJson("/api/asr/models/download", { method: "POST", body: { models: ["fa", "en-fa"] } });
-    await subscribeJob(jobId, (u) => {
-      document.getElementById("asrStatusLabel").textContent = `${u.progress || 0}%`;
-    });
-    await refreshStatus();
-    toast("مدل‌های TinyASR با موفقیت آماده شدند", "ok");
-    rerender();
-  } catch (err) {
-    toast(err.message, "err");
-  }
-}
-
-async function installTranslateModels() {
-  if (state.status?.tinytranslate?.models_ready) {
-    toast("مدل‌های آفلاین TinyTranslate برای انگلیسی و فارسی آماده هستند (en ⇄ fa)", "ok");
-    return;
-  }
-  try {
-    toast("شروع دانلود بسته‌های آفلاین TinyTranslate (en و fa)...", "");
-    const { jobId } = await apiJson("/api/translate/models/download", { method: "POST", body: { langs: ["en", "fa"] } });
-    await subscribeJob(jobId, (u) => {
-      document.getElementById("translateStatusLabel").textContent = `${u.progress || 0}%`;
-    });
-    await refreshStatus();
-    toast("مدل‌های آفلاین TinyTranslate آماده شدند", "ok");
-    rerender();
-  } catch (err) {
-    toast(err.message, "err");
-  }
+async function refreshAllMeta() {
+  await Promise.all([refreshStatus(), refreshTtsInfo()]);
 }
 
 async function createAndOpenSession(inputType = "media") {
@@ -195,6 +166,7 @@ async function openSessionById(tid) {
 }
 
 const archiveDrawer = new ArchiveDrawer({
+  getCatalog: () => state.catalog,
   onOpen: openSessionById,
   onDeletedActive: async () => {
     const { sessions } = await apiJson("/api/translations");
@@ -207,7 +179,7 @@ const archiveDrawer = new ArchiveDrawer({
 const settingsDrawer = new SettingsDrawer({
   getStatus: () => state.status,
   onSettingsUpdated: async () => {
-    await Promise.all([refreshStatus(), refreshTtsInfo()]);
+    await refreshAllMeta();
     rerender();
   },
   onToast: toast,
@@ -220,8 +192,8 @@ titleInput.addEventListener("input", () => {
   markTranslationDirty();
 });
 
-document.getElementById("asrStatusBtn").addEventListener("click", installAsrModels);
-document.getElementById("translateStatusBtn").addEventListener("click", installTranslateModels);
+document.getElementById("asrStatusBtn").addEventListener("click", () => settingsDrawer.open("languages"));
+document.getElementById("translateStatusBtn").addEventListener("click", () => settingsDrawer.open("languages"));
 
 document.getElementById("newSessionBtn").addEventListener("click", async () => {
   await saveTranslationNow();
@@ -254,7 +226,7 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (mod && e.key.toLowerCase() === "f") {
-    const searchEl = document.getElementById("trCueSearch");
+    const searchEl = document.getElementById("trCueSearchInput");
     if (searchEl) {
       e.preventDefault();
       searchEl.focus();

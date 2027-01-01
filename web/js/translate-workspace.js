@@ -27,12 +27,52 @@ function fmtMb(bytes) {
   return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function langLabel(code) {
-  return code === "fa" ? "فارسی (FA)" : "انگلیسی (EN)";
+const RTL_CODES = new Set(["fa", "ar", "he", "ur", "ps", "ku"]);
+
+function findLangInfo(code, catalog) {
+  const c = String(code || "en").toLowerCase();
+  const list = (catalog && catalog.languages) || [];
+  return list.find((l) => l.code === c) || {
+    code: c,
+    faName: c === "fa" ? "فارسی" : c === "en" ? "انگلیسی" : c.toUpperCase(),
+    enName: c.toUpperCase(),
+    native: c.toUpperCase(),
+    rtl: RTL_CODES.has(c),
+    translateInstalled: false,
+    asrSupported: false,
+    asrInstalled: false,
+    asrModel: null,
+    asrModels: [],
+  };
 }
 
-function langDir(code) {
-  return code === "fa" ? "rtl" : "ltr";
+function langLabel(code, catalog = null) {
+  const info = findLangInfo(code, catalog);
+  return `${info.faName} (${info.code.toUpperCase()})`;
+}
+
+function langDir(code, catalog = null) {
+  const info = findLangInfo(code, catalog);
+  return info.rtl || RTL_CODES.has(info.code) ? "rtl" : "ltr";
+}
+
+function renderLangOptionsHtml(selectedCode, catalog) {
+  const list = (catalog && catalog.languages) || [
+    { code: "fa", faName: "فارسی", translateInstalled: true, asrInstalled: true },
+    { code: "en", faName: "انگلیسی", translateInstalled: true, asrInstalled: true },
+  ];
+  const installed = list.filter((l) => l.translateInstalled);
+  const others = list.filter((l) => !l.translateInstalled);
+  const opt = (l) =>
+    `<option value="${esc(l.code)}" ${l.code === selectedCode ? "selected" : ""}>${esc(l.faName)} (${esc(l.code.toUpperCase())})</option>`;
+  let html = "";
+  if (installed.length) {
+    html += `<optgroup label="زبان‌های نصب‌شده (${installed.length})">${installed.map(opt).join("")}</optgroup>`;
+  }
+  if (others.length) {
+    html += `<optgroup label="سایر زبان‌ها (نیاز به نصب)">${others.map(opt).join("")}</optgroup>`;
+  }
+  return html;
 }
 
 function stripTags(s) {
@@ -105,46 +145,64 @@ export function renderTranslateWorkspace(container, ctx) {
   }
 
   const itype = sess.inputType || "media";
-  const srcLang = sess.sourceLang === "fa" ? "fa" : "en";
-  const tgtLang = srcLang === "fa" ? "en" : "fa";
+  const catalog = ctx.catalog || { languages: [] };
+  const srcLang = String(sess.sourceLang || "en").toLowerCase();
+  const tgtLang = String(sess.targetLang || (srcLang === "fa" ? "en" : "fa")).toLowerCase();
+  const srcInfo = findLangInfo(srcLang, catalog);
+  const tgtInfo = findLangInfo(tgtLang, catalog);
   const cues = sess.cues || [];
   const media = sess.media || {};
   const hasRawMedia = Boolean(media.storedFile);
   const isVideo = hasRawMedia && media.kind === "video";
   const mediaUrl = hasRawMedia ? `/tfiles/${encodeURIComponent(sess.id)}/${encodeURIComponent(media.storedFile)}` : "";
   const vcfg = sess.videoExportConfig || { mode: "hardsub", track: "translated", fontSize: "medium", style: "box", position: "bottom" };
-  const dcfg = sess.dubConfig || { engine: "pokka", voice: tgtLang, profileId: "builtin-dub", originalGain: 0.15, maxSpeed: 1.35 };
+  const defaultDubEng = (tgtLang === "fa" || tgtLang === "en") ? "pokka" : "gemini";
+  const dcfg = sess.dubConfig || { engine: defaultDubEng, voice: defaultDubEng === "gemini" ? "Sadaltager" : tgtLang, profileId: "builtin-dub", originalGain: 0.15, maxSpeed: 1.35 };
   const outputs = sess.outputs || {};
   const trStatus = ctx.status?.tinytranslate || {};
   const asrStatus = ctx.status?.tinyasr || {};
   const pairKey = `${srcLang}->${tgtLang}`;
   const trReady = Boolean((trStatus.pair_ready || {})[pairKey]);
-  const neededAsrModel = srcLang === "en" ? "en-fa" : (sess.asrModel === "en-fa" ? "en-fa" : "fa");
-  const asrReady = Boolean((asrStatus.model_ready || {})[neededAsrModel]);
+  const missingTrLangs = [srcLang, tgtLang].filter((c) => !(trStatus.installed_langs || []).includes(c));
+  const asrSupported = Boolean(srcInfo.asrSupported);
+  const neededAsrModel = srcInfo.asrInstalledModel || srcInfo.asrModel || "";
+  const asrReady = Boolean(srcInfo.asrInstalled && neededAsrModel && (asrStatus.model_ready || {})[neededAsrModel]);
   const hasFfmpeg = Boolean(ctx.status?.ffmpeg);
   const hasYtdlp = Boolean(ctx.status?.ytdlp);
-  const glossaryCount = Number(ctx.status?.glossaryCount || 0);
+  const glossaryCount = Number((ctx.status?.settings?.glossary || []).length || ctx.status?.glossaryCount || 0);
 
   const missingModelBanners = [];
-  if (!trReady) {
+  const needsInstallForAction = !trReady || (itype === "media" && asrSupported && !asrReady);
+  if (needsInstallForAction) {
+    const missingParts = [];
+    if (itype === "media" && asrSupported && !asrReady) {
+      missingParts.push(`مدل گفتار ${srcInfo.faName} (${neededAsrModel} · ~${srcInfo.asrMb}MB)`);
+    }
+    if (!trReady) {
+      const names = missingTrLangs.map((c) => findLangInfo(c, catalog).faName).join(" و ");
+      missingParts.push(`مدل ترجمه ${names || pairKey}`);
+    }
     missingModelBanners.push(`
       <div class="banner warn">
         <div>
-          <strong>مدل آفلاین TinyTranslate برای جفت <span class="mono">${pairKey}</span> هنوز آماده نیست.</strong>
-          <div style="font-size:12.5px;color:var(--ink-2);margin-top:2px;">بسته‌های ماژولار انگلیسی و فارسی (~۶۱ مگابایت فشرده) یک‌بار دانلود می‌شوند و پس از آن کاملاً آفلاین اجرا می‌گردد.</div>
+          <strong>برای ادامه با «${esc(srcInfo.faName)} ← ${esc(tgtInfo.faName)}»، نصب این مدل‌ها لازم است:</strong>
+          <div style="font-size:12.5px;color:var(--ink-2);margin-top:2px;">${esc(missingParts.join(" + "))} — پس از یک‌بار دانلود، کاملاً آفلاین اجرا می‌شوند.</div>
         </div>
-        <button type="button" class="btn sm primary" id="trInstallModelBtn">دانلود مدل‌های TinyTranslate</button>
+        <div class="row" style="gap:6px;">
+          <button type="button" class="btn sm primary" id="trQuickInstallNeededBtn">
+            ${itype === "media" && hasRawMedia ? `نصب مدل‌های ${esc(srcInfo.faName)} و شروع استخراج` : `نصب خودکار مدل‌های موردنیاز`}
+          </button>
+          <button type="button" class="btn sm ghost" id="trOpenLangMgrBtn">مدیریت زبان‌ها</button>
+        </div>
       </div>
     `);
-  }
-  if (itype === "media" && !asrReady) {
+  } else if (itype === "media" && !asrSupported) {
     missingModelBanners.push(`
       <div class="banner warn">
         <div>
-          <strong>مدل استخراج صوت به متن TinyASR (<span class="mono">${neededAsrModel}</span>) نصب نیست.</strong>
-          <div style="font-size:12.5px;color:var(--ink-2);margin-top:2px;">برای تبدیل گفتار کلیپ، فیلم یا صوت به زیرنویس زمان‌دار، ابتدا مدل TinyASR را نصب کنید.</div>
+          <strong>زبان «${esc(srcInfo.faName)} (${esc(srcLang)})» در TinyASR مدل گفتار ندارد.</strong>
+          <div style="font-size:12.5px;color:var(--ink-2);margin-top:2px;">می‌توانید فایل زیرنویس SRT/VTT یا متن این زبان را به‌صورت آفلاین ترجمه کنید.</div>
         </div>
-        <button type="button" class="btn sm" id="trInstallAsrBtn">دانلود مدل TinyASR</button>
       </div>
     `);
   }
@@ -170,11 +228,16 @@ export function renderTranslateWorkspace(container, ctx) {
           </div>
 
           <div class="tr-lang-bar">
-            <span class="lang-chip ${srcLang === "en" ? "en" : "fa"}">${langLabel(srcLang)}</span>
-            <button type="button" class="btn icon-only sm" id="trSwapLangBtn" title="جابه‌جایی جهت ترجمه (en ⇄ fa)" aria-label="جابه‌جایی زبان مبدأ و مقصد">
+            <select id="trSourceLangSel" class="select lang-select" aria-label="زبان مبدأ">
+              ${renderLangOptionsHtml(srcLang, catalog)}
+            </select>
+            <button type="button" class="btn icon-only sm" id="trSwapLangBtn" title="جابه‌جایی زبان مبدأ و مقصد" aria-label="جابه‌جایی زبان مبدأ و مقصد">
               <svg class="ico" viewBox="0 0 24 24"><path d="M7 16l-4-4 4-4M3 12h18M17 8l4 4-4 4"/></svg>
             </button>
-            <span class="lang-chip ${tgtLang === "en" ? "en" : "fa"}">${langLabel(tgtLang)}</span>
+            <select id="trTargetLangSel" class="select lang-select" aria-label="زبان مقصد">
+              ${renderLangOptionsHtml(tgtLang, catalog)}
+            </select>
+            <button type="button" class="btn ghost sm" id="trManageLangsBtn" title="دانلود یا حذف مدل‌های ۸۲ زبان">+ زبان‌ها</button>
           </div>
 
           <div class="tr-controls-inline">
@@ -188,12 +251,9 @@ export function renderTranslateWorkspace(container, ctx) {
               <option value="informal" ${sess.tone === "informal" ? "selected" : ""}>محاوره‌ای</option>
               <option value="formal" ${sess.tone === "formal" ? "selected" : ""}>رسمی</option>
             </select>
-            ${itype === "media" ? `
-              <select id="trAsrModelSel" class="select tr-compact-sel" aria-label="مدل استخراج صوت TinyASR" ${srcLang === "en" ? "disabled" : ""}>
-                ${srcLang === "en"
-                  ? `<option value="en-fa" selected>ASR انگلیسی (en-fa)</option>`
-                  : `<option value="fa" ${sess.asrModel !== "en-fa" ? "selected" : ""}>ASR فارسی دقیق (fa)</option>
-                     <option value="en-fa" ${sess.asrModel === "en-fa" ? "selected" : ""}>ASR دوزبانه (en-fa)</option>`}
+            ${itype === "media" && srcInfo.asrModels && srcInfo.asrModels.length > 1 ? `
+              <select id="trAsrModelSel" class="select tr-compact-sel" aria-label="مدل استخراج صوت TinyASR">
+                ${srcInfo.asrModels.map((mk) => `<option value="${esc(mk)}" ${(sess.asrModel || neededAsrModel) === mk ? "selected" : ""}>ASR: ${esc(mk)}</option>`).join("")}
               </select>
             ` : ""}
             <label class="row tr-check-label" title="حفظ تگ‌های ساده زیرنویس مثل ایتالیک و بولد">
@@ -226,12 +286,12 @@ export function renderTranslateWorkspace(container, ctx) {
       </section>
 
       ${itype === "text"
-        ? renderTextModeHtml(sess, srcLang, tgtLang, outputs)
-        : renderMediaSubModeHtml(sess, ctx, itype, srcLang, tgtLang, cues, media, hasRawMedia, isVideo, mediaUrl, vcfg, dcfg, outputs, hasFfmpeg, hasYtdlp)}
+        ? renderTextModeHtml(sess, srcLang, tgtLang, outputs, catalog)
+        : renderMediaSubModeHtml(sess, ctx, itype, srcLang, tgtLang, cues, media, hasRawMedia, isVideo, mediaUrl, vcfg, dcfg, outputs, hasFfmpeg, hasYtdlp, catalog)}
     </div>
   `;
 
-  bindTopToolbarEvents(container, ctx, sess);
+  bindTopToolbarEvents(container, ctx, sess, { srcLang, tgtLang, missingTrLangs, asrSupported, asrReady, neededAsrModel, hasRawMedia, itype });
   if (itype === "text") {
     bindTextModeEvents(container, ctx, sess);
   } else {
@@ -239,7 +299,7 @@ export function renderTranslateWorkspace(container, ctx) {
   }
 }
 
-function renderTextModeHtml(sess, srcLang, tgtLang, outputs) {
+function renderTextModeHtml(sess, srcLang, tgtLang, outputs, catalog) {
   const srcText = String(sess.sourceText || "");
   const trText = String(sess.translatedText || "");
   const srcLines = srcText.trim() ? srcText.trim().split(/\r?\n/).filter(Boolean).length : 0;
@@ -249,7 +309,7 @@ function renderTextModeHtml(sess, srcLang, tgtLang, outputs) {
       <div class="tr-text-grid">
         <div class="field">
           <label for="trSourceTextArea">
-            <span>متن مبدأ (${langLabel(srcLang)})</span>
+            <span>متن مبدأ (${esc(langLabel(srcLang, catalog))})</span>
             <span class="row">
               <span style="font-size:11.5px;color:var(--ink-3);"><span class="mono">${srcText.length}</span> کاراکتر · <span class="mono">${srcLines}</span> خط</span>
               <button type="button" class="btn ghost sm" id="trAutoDetectBtn">تشخیص خودکار زبان</button>
@@ -258,14 +318,14 @@ function renderTextModeHtml(sess, srcLang, tgtLang, outputs) {
           <textarea
             id="trSourceTextArea"
             class="textarea tr-dual-textarea"
-            dir="${langDir(srcLang)}"
-            placeholder="${srcLang === "en" ? "Paste or type English text here..." : "متن فارسی را اینجا وارد یا پیست کنید..."}"
+            dir="${langDir(srcLang, catalog)}"
+            placeholder="متن مبدأ را اینجا وارد یا پیست کنید..."
           >${esc(srcText)}</textarea>
         </div>
 
         <div class="field">
           <label for="trTargetTextArea">
-            <span>متن ترجمه‌شده (${langLabel(tgtLang)})</span>
+            <span>متن ترجمه‌شده (${esc(langLabel(tgtLang, catalog))})</span>
             <span class="row">
               <button type="button" class="btn ghost sm" id="trCopyPlainBtn" ${trText.trim() ? "" : "disabled"}>کپی ترجمه</button>
               ${outputs.translatedTxt ? `<a class="btn ghost sm" href="${esc(outputs.translatedTxt)}" download="translated.txt">دانلود TXT</a>` : ""}
@@ -274,8 +334,8 @@ function renderTextModeHtml(sess, srcLang, tgtLang, outputs) {
           <textarea
             id="trTargetTextArea"
             class="textarea tr-dual-textarea"
-            dir="${langDir(tgtLang)}"
-            placeholder="${tgtLang === "fa" ? "خروجی ترجمه آفلاین اینجا نمایش داده می‌شود و قابل ویرایش است..." : "Offline translation output will appear here..."}"
+            dir="${langDir(tgtLang, catalog)}"
+            placeholder="خروجی ترجمه آفلاین اینجا نمایش داده می‌شود و قابل ویرایش است..."
           >${esc(trText)}</textarea>
         </div>
       </div>
@@ -312,15 +372,20 @@ function renderMediaSubModeHtml(
   dcfg,
   outputs,
   hasFfmpeg,
-  hasYtdlp
+  hasYtdlp,
+  catalog
 ) {
   const translatedCount = cues.filter((c) => String(c.translatedText || "").trim()).length;
   const hasAnyTranslation = translatedCount > 0 || Boolean(String(sess.translatedText || "").trim());
   const tts = ctx.ttsInfo || { profiles: [], pokka_voices: [], gemini: { voices: [] } };
-  const dubEngine = dcfg.engine === "gemini" ? "gemini" : "pokka";
+  const pokkaAllowed = tgtLang === "fa" || tgtLang === "en";
+  const dubEngine = (!pokkaAllowed || dcfg.engine === "gemini") ? "gemini" : "pokka";
   const dubVoices = dubEngine === "gemini"
     ? (tts.gemini?.voices || [{ id: "Sadaltager", name: "Sadaltager" }])
     : (tts.pokka_voices || [{ id: "fa", name: "فارسی پیش‌فرض (Pokka)" }, { id: "en", name: "انگلیسی (Pokka)" }]);
+  const detTop = Array.isArray(media.detectedTop) ? media.detectedTop : [];
+  const detCode = media.detectedLang || "";
+  const detInfo = detCode ? findLangInfo(detCode, catalog) : null;
 
   return `
     <div class="tr-workspace-grid">
@@ -390,6 +455,29 @@ function renderMediaSubModeHtml(
                   ${media.width && media.height ? `<span>${media.width}×${media.height}</span>` : ""}
                   <span>${fmtMb(media.sizeBytes)}</span>
                 </div>
+              </div>
+
+              <div class="tr-detect-strip" id="trDetectStrip">
+                <div class="row-between">
+                  <div>
+                    ${detInfo ? `
+                      <span>زبان گفتار تشخیص‌داده‌شده: <strong>${esc(detInfo.faName)} (${esc(detInfo.code.toUpperCase())})</strong></span>
+                      ${media.detectedPercent ? `<span class="lang-pill-tag ok" style="margin-inline-start:6px;">اطمینان ${media.detectedPercent}٪</span>` : ""}
+                    ` : `<span style="color:var(--ink-2);">تشخیص هوشمند زبان گفتار (TinyLID + Silero VAD)</span>`}
+                  </div>
+                  <button type="button" class="btn ghost sm" id="trDetectAudioLangBtn" title="تحلیل هوشمند بخش گفتاری فایل با TinyLID">
+                    ${detInfo ? "تشخیص مجدد" : "تشخیص خودکار زبان"}
+                  </button>
+                </div>
+                ${detTop.length > 1 ? `
+                  <div class="tr-detect-chips">
+                    ${detTop.slice(0, 3).map((item) => `
+                      <button type="button" class="tr-detect-chip ${item.code === srcLang ? "active" : ""}" data-pick-src-lang="${esc(item.code)}">
+                        ${esc(item.faName || item.code)} (${item.percent || 0}٪)
+                      </button>
+                    `).join("")}
+                  </div>
+                ` : ""}
               </div>
             ` : ""}
 
@@ -508,8 +596,8 @@ function renderMediaSubModeHtml(
               <div class="field">
                 <label for="trDubEngineSel">موتور دوبله</label>
                 <select id="trDubEngineSel" class="select">
-                  <option value="pokka" ${dubEngine === "pokka" ? "selected" : ""}>Pokka آفلاین</option>
-                  <option value="gemini" ${dubEngine === "gemini" ? "selected" : ""}>Gemini آنلاین</option>
+                  <option value="pokka" ${dubEngine === "pokka" ? "selected" : ""} ${pokkaAllowed ? "" : "disabled"}>Pokka آفلاین ${pokkaAllowed ? "" : "(فقط فارسی/انگلیسی)"}</option>
+                  <option value="gemini" ${dubEngine === "gemini" ? "selected" : ""}>Gemini آنلاین (چندزبانه)</option>
                 </select>
               </div>
               <div class="field">
@@ -571,9 +659,10 @@ function renderCueEditorRegion(container, ctx, sess, onAfterMutate) {
   const panel = container.querySelector("#trCueEditorPanel");
   if (!panel) return;
 
+  const catalog = ctx.catalog || { languages: [] };
   const itype = sess.inputType || "media";
-  const srcLang = sess.sourceLang === "fa" ? "fa" : "en";
-  const tgtLang = srcLang === "fa" ? "en" : "fa";
+  const srcLang = String(sess.sourceLang || "en").toLowerCase();
+  const tgtLang = String(sess.targetLang || (srcLang === "fa" ? "en" : "fa")).toLowerCase();
   const hasRawMedia = Boolean(sess.media?.storedFile);
   const cues = sess.cues || [];
   const qa = computeCueMetrics(cues);
@@ -708,8 +797,8 @@ function renderCueEditorRegion(container, ctx, sess, onAfterMutate) {
               </div>
             </div>
             <div class="tr-cue-inputs">
-              <textarea class="textarea tr-cue-ta" rows="2" dir="${langDir(srcLang)}" data-cue-src="${idx}" placeholder="متن مبدأ (${srcLang.toUpperCase()})">${esc(cue.sourceText)}</textarea>
-              <textarea class="textarea tr-cue-ta tr-cue-ta-tgt" rows="2" dir="${langDir(tgtLang)}" data-cue-tgt="${idx}" placeholder="متن ترجمه (${tgtLang.toUpperCase()})">${esc(cue.translatedText)}</textarea>
+              <textarea class="textarea tr-cue-ta" rows="2" dir="${langDir(srcLang, catalog)}" data-cue-src="${idx}" placeholder="متن مبدأ (${srcLang.toUpperCase()})">${esc(cue.sourceText)}</textarea>
+              <textarea class="textarea tr-cue-ta tr-cue-ta-tgt" rows="2" dir="${langDir(tgtLang, catalog)}" data-cue-tgt="${idx}" placeholder="متن ترجمه (${tgtLang.toUpperCase()})">${esc(cue.translatedText)}</textarea>
             </div>
           </div>
         `).join("")}
@@ -1061,7 +1150,7 @@ async function runTrackedJob(container, ctx, jobFactory, onDone) {
   }
 }
 
-function bindTopToolbarEvents(container, ctx, sess) {
+function bindTopToolbarEvents(container, ctx, sess, info) {
   container.querySelectorAll("[data-tr-input]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.trInput;
@@ -1072,13 +1161,70 @@ function bindTopToolbarEvents(container, ctx, sess) {
     });
   });
 
-  container.querySelector("#trSwapLangBtn")?.addEventListener("click", () => {
-    const prevSrc = sess.sourceLang === "fa" ? "fa" : "en";
-    sess.sourceLang = prevSrc === "en" ? "fa" : "en";
-    sess.targetLang = sess.sourceLang === "en" ? "fa" : "en";
-    if (sess.sourceLang === "en") sess.asrModel = "en-fa";
+  const applySourceLang = (nextSrc) => {
+    sess.sourceLang = nextSrc;
+    if (sess.targetLang === nextSrc || !sess.targetLang) {
+      sess.targetLang = nextSrc === "fa" ? "en" : "fa";
+    }
+    const li = findLangInfo(nextSrc, ctx.catalog);
+    sess.asrModel = li.asrInstalledModel || li.asrModel || "";
     ctx.markTranslationDirty();
     ctx.rerender();
+  };
+
+  container.querySelector("#trSourceLangSel")?.addEventListener("change", (e) => {
+    applySourceLang(e.target.value);
+  });
+
+  container.querySelector("#trTargetLangSel")?.addEventListener("change", (e) => {
+    const nextTgt = e.target.value;
+    if (nextTgt === sess.sourceLang) {
+      sess.sourceLang = sess.targetLang || (nextTgt === "fa" ? "en" : "fa");
+    }
+    sess.targetLang = nextTgt;
+    ctx.markTranslationDirty();
+    ctx.rerender();
+  });
+
+  container.querySelector("#trSwapLangBtn")?.addEventListener("click", () => {
+    const prevSrc = String(sess.sourceLang || "en");
+    const prevTgt = String(sess.targetLang || (prevSrc === "fa" ? "en" : "fa"));
+    sess.sourceLang = prevTgt;
+    sess.targetLang = prevSrc;
+    const li = findLangInfo(sess.sourceLang, ctx.catalog);
+    sess.asrModel = li.asrInstalledModel || li.asrModel || "";
+    ctx.markTranslationDirty();
+    ctx.rerender();
+  });
+
+  container.querySelector("#trManageLangsBtn")?.addEventListener("click", () => ctx.openSettings("languages"));
+  container.querySelector("#trOpenLangMgrBtn")?.addEventListener("click", () => ctx.openSettings("languages"));
+
+  container.querySelector("#trQuickInstallNeededBtn")?.addEventListener("click", async () => {
+    const langsToInstall = Array.from(new Set([...(info.missingTrLangs || [])]));
+    const needAsr = Boolean(info.itype === "media" && info.asrSupported && !info.asrReady);
+    if (needAsr && !langsToInstall.includes(info.srcLang)) langsToInstall.push(info.srcLang);
+    await runTrackedJob(
+      container,
+      ctx,
+      () =>
+        apiJson("/api/languages/install", {
+          method: "POST",
+          body: {
+            langs: langsToInstall.length ? langsToInstall : [info.srcLang, info.tgtLang],
+            includeTranslate: (info.missingTrLangs || []).length > 0,
+            includeAsr: needAsr,
+          },
+        }),
+      async () => {
+        await ctx.refreshCatalog();
+        ctx.toast("مدل‌های موردنیاز با موفقیت نصب شدند", "ok");
+        ctx.rerender();
+        if (info.itype === "media" && info.hasRawMedia) {
+          document.getElementById("trExtractAndTranslateBtn")?.click();
+        }
+      }
+    );
   });
 
   container.querySelector("#trBeamSel")?.addEventListener("change", (e) => {
@@ -1105,9 +1251,6 @@ function bindTopToolbarEvents(container, ctx, sess) {
     e.preventDefault();
     ctx.openSettings("glossary");
   });
-
-  container.querySelector("#trInstallModelBtn")?.addEventListener("click", () => ctx.installTranslateModels());
-  container.querySelector("#trInstallAsrBtn")?.addEventListener("click", () => ctx.installAsrModels());
 
   container.querySelector("#trResetAllBtn")?.addEventListener("click", async () => {
     const hasAnything =
@@ -1163,7 +1306,7 @@ function bindTextModeEvents(container, ctx, sess) {
       sess.targetLang = res.targetLang;
       ctx.markTranslationDirty();
       ctx.rerender();
-      ctx.toast(`زبان تشخیص داده شد: ${langLabel(res.sourceLang)} → ${langLabel(res.targetLang)}`, "ok");
+      ctx.toast(`زبان تشخیص داده شد: ${langLabel(res.sourceLang, ctx.catalog)} → ${langLabel(res.targetLang, ctx.catalog)}`, "ok");
     } catch (err) {
       ctx.toast(err.message, "err");
     }
@@ -1273,8 +1416,8 @@ function bindMediaSubModeEvents(container, ctx, sess, isVideo) {
     const srcTxt = String(cue.sourceText || "").trim();
     const primary = tgtTxt || srcTxt;
     const vcfg = sess.videoExportConfig || {};
-    const tgtDir = langDir(sess.targetLang === "en" ? "en" : "fa");
-    const srcDir = langDir(sess.sourceLang === "fa" ? "fa" : "en");
+    const tgtDir = langDir(sess.targetLang || "fa", ctx.catalog);
+    const srcDir = langDir(sess.sourceLang || "en", ctx.catalog);
 
     let html = `<div class="tr-sub-line main" dir="${tgtTxt ? tgtDir : srcDir}">${esc(primary)}</div>`;
     if (vcfg.track === "bilingual" && tgtTxt && srcTxt) {
@@ -1291,6 +1434,45 @@ function bindMediaSubModeEvents(container, ctx, sess, isVideo) {
     player.addEventListener("timeupdate", () => updateOverlay(false));
     player.addEventListener("seeked", () => updateOverlay(true));
   }
+
+  // Smart Audio Language Detection (TinyLID + Silero VAD)
+  const runAutoDetectAudioLang = async (quietIfFailed = false) => {
+    if (!sess.media?.storedFile) return;
+    await runTrackedJob(
+      container,
+      ctx,
+      () =>
+        apiJson(`/api/translations/${encodeURIComponent(sess.id)}/detect-language`, {
+          method: "POST",
+          body: { session: sess, autoApply: true },
+        }),
+      async (res) => {
+        Object.assign(sess, res.session);
+        await ctx.refreshCatalog();
+        const det = res.detection || {};
+        if (det.language) {
+          ctx.toast(`زبان گفتار تشخیص داده شد: ${det.faName || det.language} (${det.percent || 0}٪)`, "ok");
+        } else if (!quietIfFailed) {
+          ctx.toast("گفتاری برای تشخیص زبان در فایل یافت نشد", "err");
+        }
+        ctx.rerender();
+      }
+    );
+  };
+
+  container.querySelector("#trDetectAudioLangBtn")?.addEventListener("click", () => runAutoDetectAudioLang(false));
+  container.querySelectorAll("[data-pick-src-lang]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const code = btn.dataset.pickSrcLang;
+      if (!code || code === sess.sourceLang) return;
+      sess.sourceLang = code;
+      if (sess.targetLang === code) sess.targetLang = code === "fa" ? "en" : "fa";
+      const li = findLangInfo(code, ctx.catalog);
+      sess.asrModel = li.asrInstalledModel || li.asrModel || "";
+      ctx.markTranslationDirty();
+      ctx.rerender();
+    });
+  });
 
   // URL import via yt-dlp
   container.querySelector("#trFetchUrlBtn")?.addEventListener("click", async () => {
@@ -1309,12 +1491,15 @@ function bindMediaSubModeEvents(container, ctx, sess, isVideo) {
           method: "POST",
           body: { session: sess, url, quality, grabSubtitles },
         }),
-      (res) => {
+      async (res) => {
         Object.assign(sess, res.session);
         currentPage = 1;
         const capNote = res.grabbedCues ? ` + ${res.grabbedCues} خط زیرنویس آماده دریافت شد` : "";
         ctx.toast(`ویدیو از لینک دریافت شد${capNote}`, "ok");
         ctx.rerender();
+        if (!res.grabbedCues) {
+          await runAutoDetectAudioLang(true);
+        }
       }
     );
   });
@@ -1337,8 +1522,9 @@ function bindMediaSubModeEvents(container, ctx, sess, isVideo) {
         }
       );
       Object.assign(sess, res.session);
-      ctx.toast(`فایل «${file.name}» بارگذاری شد`, "ok");
+      ctx.toast(`فایل «${file.name}» بارگذاری شد — در حال تشخیص هوشمند زبان گفتار...`, "ok");
       ctx.rerender();
+      await runAutoDetectAudioLang(true);
     } catch (err) {
       ctx.toast(err.message, "err");
     } finally {
@@ -1376,7 +1562,7 @@ function bindMediaSubModeEvents(container, ctx, sess, isVideo) {
       });
       Object.assign(sess, res.session);
       currentPage = 1;
-      ctx.toast(`${res.cuesCount} خط زیرنویس وارد شد (زبان مبدأ: ${langLabel(res.detectedLang)})`, "ok");
+      ctx.toast(`${res.cuesCount} خط زیرنویس وارد شد (زبان مبدأ: ${langLabel(res.detectedLang, ctx.catalog)})`, "ok");
       ctx.rerender();
     } catch (err) {
       ctx.toast(err.message, "err");

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.ffmpeg_util import find_ffmpeg_exe, find_ffprobe_exe, probe_media_info, require_ffmpeg_exe
+from server.languages import detect_text_language, is_rtl_lang
 
 # ===== CONFIGURATION =====
 SUPPORTED_SUBTITLE_EXTS = {".srt", ".vtt", ".ass", ".ssa"}
@@ -34,17 +35,12 @@ _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 # ===== LANGUAGE DETECTION =====
 def detect_language(text: str) -> str:
-    """Detect whether text is primarily Persian ('fa') or English ('en')."""
-    sample = str(text or "")
-    fa_count = len(_PERSIAN_RE.findall(sample))
-    en_count = len(_LATIN_RE.findall(sample))
-    if fa_count == 0 and en_count == 0:
-        return "en"
-    return "fa" if fa_count >= en_count else "en"
+    """Detect the dominant language code of subtitle or plain text offline."""
+    return detect_text_language(text)
 
 
 def is_rtl_text(text: str) -> bool:
-    return detect_language(text) == "fa"
+    return is_rtl_lang(detect_language(text))
 
 
 # ===== TIME FORMATTING / PARSING =====
@@ -359,7 +355,7 @@ def format_ass_for_hardsub(
         shadow_px = 0
         back_color = "&H45000000"
 
-    encoding = 178 if target_lang == "fa" else 1
+    encoding = 178 if is_rtl_lang(target_lang) else 1
     header = "\n".join(
         [
             "[Script Info]",

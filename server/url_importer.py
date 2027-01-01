@@ -147,7 +147,10 @@ def download_url_into_session(
             ydl_opts["ffmpeg_location"] = ffmpeg_exe
 
     if grab_subtitles:
-        langs = ["en", "en-US", "en-GB", "fa"] if preferred_lang != "fa" else ["fa", "en", "en-US"]
+        langs: list[str] = []
+        for lc in (preferred_lang, "en", "en-US", "fa"):
+            if lc and lc not in langs:
+                langs.append(lc)
         ydl_opts["writesubtitles"] = True
         ydl_opts["writeautomaticsub"] = True
         ydl_opts["subtitleslangs"] = langs
@@ -193,10 +196,8 @@ def download_url_into_session(
     sub_filename = ""
 
     if grab_subtitles:
-        picked = _pick_downloaded_subtitle(
-            tmp_sub_dir,
-            ("en", "fa") if preferred_lang != "fa" else ("fa", "en"),
-        )
+        pref_order = tuple(dict.fromkeys([preferred_lang, "en", "fa"]))
+        picked = _pick_downloaded_subtitle(tmp_sub_dir, pref_order)
         if picked is not None:
             sub_path, lang_hint = picked
             try:
@@ -204,7 +205,7 @@ def download_url_into_session(
                 cues = parse_subtitle(raw_sub, sub_path.suffix)
                 if cues:
                     sub_filename = sub_path.name
-                    detected_lang = lang_hint if lang_hint in ("en", "fa") else detect_language(
+                    detected_lang = lang_hint or detect_language(
                         "\n".join(c["sourceText"] for c in cues[:25])
                     )
             except Exception:

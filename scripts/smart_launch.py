@@ -182,13 +182,13 @@ else:
         on_progress=lambda u: print(f"       TinyTranslate: {u.get('progress', 0)}% - {u.get('stage', '')}", flush=True),
     )
 
-if asr["models_ready"]:
-    print("  [OK] مدل‌های TinyASR (fa و en-fa) آماده هستند.", flush=True)
+if asr["models_ready"] and asr.get("lid_ready"):
+    print("  [OK] مدل‌های TinyASR (fa، en-fa) و تشخیص زبان صوت (TinyLID) آماده هستند.", flush=True)
 else:
-    print("  [DL] دانلود خودکار مدل‌های آفلاین TinyASR (fa و en-fa)...", flush=True)
+    print("  [DL] دانلود خودکار مدل‌های آفلاین TinyASR و TinyLID (تشخیص زبان صوت)...", flush=True)
     download_models(
         root,
-        models=["fa", "en-fa"],
+        models=["lid", "fa", "en-fa"],
         on_progress=lambda u: print(f"       TinyASR: {u.get('progress', 0)}% - {u.get('stage', '')}", flush=True),
     )
 """

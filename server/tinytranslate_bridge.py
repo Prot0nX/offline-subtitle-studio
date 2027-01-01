@@ -1,4 +1,4 @@
-"""Native Rust tinytranslate-cli bridge: modular pack management and offline EN <-> FA translation."""
+"""Native Rust tinytranslate-cli bridge: modular 82-language pack management and offline translation."""
 
 from __future__ import annotations
 
@@ -15,19 +15,22 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from server.languages import LANGUAGES, is_valid_lang, normalize_lang_code
+
 # ===== CONFIGURATION =====
-SUPPORTED_LANGS: tuple[str, ...] = ("en", "fa")
+SUPPORTED_LANGS: tuple[str, ...] = tuple(LANGUAGES.keys())
 SUPPORTED_TONES: tuple[str, ...] = ("neutral", "informal", "formal")
 MIN_VALID_PACK_BYTES = 100_000
 DEFAULT_BEAM = 4
 
 MODEL_BASE_URL = "https://raw.githubusercontent.com/dkaraush/tinytranslate/main/models"
 
-PACK_FILES: dict[str, list[str]] = {
-    "core": ["core.ttpack"],
-    "en": ["en.ttpack", "en_in.ttpack", "en_out.ttpack"],
-    "fa": ["fa.ttpack", "fa_in.ttpack", "fa_out.ttpack"],
-}
+
+def pack_files_for_lang(lang: str) -> list[str]:
+    code = normalize_lang_code(lang, default="")
+    if not code:
+        return []
+    return [f"{code}.ttpack", f"{code}_in.ttpack", f"{code}_out.ttpack"]
 
 
 # ===== PATH HELPERS =====
@@ -63,34 +66,38 @@ def _is_valid_pack(path: Path) -> bool:
     return path.is_file() and path.stat().st_size >= MIN_VALID_PACK_BYTES
 
 
-# ===== STATUS & DOWNLOAD SERVICES =====
+# ===== STATUS, DOWNLOAD & DELETE SERVICES =====
 def get_translate_status(root: Path) -> dict[str, Any]:
-    """Inspect binary and modular pack availability for EN <-> FA translation."""
+    """Inspect binary and modular pack availability across all installed languages."""
     root_p = Path(root)
     bpath = binary_path(root_p)
     mdir = models_dir(root_p)
     binary_ok = bpath.is_file()
     core_ok = _is_valid_pack(mdir / "core.ttpack")
 
-    missing: list[str] = []
-    if not core_ok:
-        missing.append("core.ttpack")
-
     installed_langs: list[str] = []
+    lang_sizes_mb: dict[str, float] = {}
     for lang in SUPPORTED_LANGS:
-        files = PACK_FILES[lang]
-        lang_missing = [f for f in files if not _is_valid_pack(mdir / f)]
-        missing.extend(lang_missing)
-        if not lang_missing:
+        files = pack_files_for_lang(lang)
+        if all(_is_valid_pack(mdir / f) for f in files):
             installed_langs.append(lang)
+            total_b = sum((mdir / f).stat().st_size for f in files)
+            lang_sizes_mb[lang] = round(total_b / (1024 * 1024), 1)
 
-    pair_ready: dict[str, bool] = {}
-    for src in SUPPORTED_LANGS:
-        for tgt in SUPPORTED_LANGS:
-            if src == tgt:
-                continue
-            reqs = _required_files_for_pair(src, tgt)
-            pair_ready[f"{src}->{tgt}"] = binary_ok and all(_is_valid_pack(mdir / f) for f in reqs)
+    # Default pair readiness (en <-> fa) + all installed cross-pairs
+    pair_ready: dict[str, bool] = {"en->fa": False, "fa->en": False}
+    for src in installed_langs:
+        for tgt in installed_langs:
+            if src != tgt:
+                pair_ready[f"{src}->{tgt}"] = binary_ok and core_ok
+
+    missing_default: list[str] = []
+    if not core_ok:
+        missing_default.append("core.ttpack")
+    for base_lang in ("en", "fa"):
+        for f in pack_files_for_lang(base_lang):
+            if not _is_valid_pack(mdir / f):
+                missing_default.append(f)
 
     return {
         "binary_ready": binary_ok,
@@ -99,9 +106,10 @@ def get_translate_status(root: Path) -> dict[str, Any]:
         "core_ready": core_ok,
         "supported_langs": list(SUPPORTED_LANGS),
         "installed_langs": installed_langs,
+        "lang_sizes_mb": lang_sizes_mb,
         "pair_ready": pair_ready,
-        "models_ready": binary_ok and all(pair_ready.values()),
-        "missing_files": missing,
+        "models_ready": binary_ok and core_ok and len(installed_langs) >= 2,
+        "missing_files": missing_default,
     }
 
 
@@ -118,19 +126,24 @@ def download_translate_models(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Ensure core.ttpack and requested language packs (en, fa) exist in data/models/tinytranslate/."""
+    """Ensure core.ttpack and requested language packs exist in data/models/tinytranslate/."""
     root_p = Path(root)
     mdir = models_dir(root_p)
     mdir.mkdir(parents=True, exist_ok=True)
     local_repo_models = root_p / "native" / "tinytranslate-src" / "models"
 
-    selected = [l for l in (langs or list(SUPPORTED_LANGS)) if l in SUPPORTED_LANGS]
+    selected: list[str] = []
+    for raw_l in (langs or ["en", "fa"]):
+        if is_valid_lang(raw_l):
+            code = normalize_lang_code(raw_l)
+            if code not in selected:
+                selected.append(code)
     if not selected:
-        selected = list(SUPPORTED_LANGS)
+        selected = ["en", "fa"]
 
-    filenames: list[str] = list(PACK_FILES["core"])
+    filenames: list[str] = ["core.ttpack"]
     for lang in selected:
-        for fname in PACK_FILES[lang]:
+        for fname in pack_files_for_lang(lang):
             if fname not in filenames:
                 filenames.append(fname)
 
@@ -171,7 +184,7 @@ def download_translate_models(
             continue
 
         gz_tmp = mdir / f"{gz_name}.part"
-        req = urllib.request.Request(_pack_url(fname), headers={"User-Agent": "TakPulseStudio/0.1"})
+        req = urllib.request.Request(_pack_url(fname), headers={"User-Agent": "OfflineSubtitleStudio/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=90) as resp, open(gz_tmp, "wb") as fout:
                 total_bytes = int(resp.headers.get("Content-Length") or 0)
@@ -207,12 +220,36 @@ def download_translate_models(
     return get_translate_status(root_p)
 
 
+def delete_translate_lang(root: Path, lang: str) -> dict[str, Any]:
+    """Delete a specific language's 3 modular .ttpack files (preserving core.ttpack)."""
+    if not is_valid_lang(lang):
+        raise ValueError(f"کد زبان نامعتبر است: {lang}")
+    code = normalize_lang_code(lang)
+    mdir = models_dir(Path(root))
+    removed = 0
+    freed_bytes = 0
+    for fname in pack_files_for_lang(code):
+        fp = mdir / fname
+        if fp.is_file():
+            freed_bytes += fp.stat().st_size
+            fp.unlink(missing_ok=True)
+            removed += 1
+    return {
+        "lang": code,
+        "removedFiles": removed,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        "status": get_translate_status(Path(root)),
+    }
+
+
 # ===== CORE TRANSLATION LOGIC =====
 def _validate_request(root: Path, src: str, tgt: str, beam: int, tone: str) -> tuple[Path, Path, str, str, int, str]:
-    src_n = str(src or "").strip().lower()
-    tgt_n = str(tgt or "").strip().lower()
-    if src_n not in SUPPORTED_LANGS or tgt_n not in SUPPORTED_LANGS or src_n == tgt_n:
-        raise ValueError(f"جفت زبان پشتیبانی نمی‌شود: {src_n} -> {tgt_n} (فقط en و fa مجاز است).")
+    if not is_valid_lang(src) or not is_valid_lang(tgt):
+        raise ValueError(f"کد زبان پشتیبانی نمی‌شود: {src} -> {tgt}")
+    src_n = normalize_lang_code(src)
+    tgt_n = normalize_lang_code(tgt)
+    if src_n == tgt_n:
+        raise ValueError(f"زبان مبدأ و مقصد نمی‌توانند یکسان باشند: {src_n}")
 
     beam_n = max(1, min(8, int(beam)))
     tone_n = str(tone or "neutral").strip().lower()
@@ -228,7 +265,7 @@ def _validate_request(root: Path, src: str, tgt: str, beam: int, tone: str) -> t
     missing = [f for f in _required_files_for_pair(src_n, tgt_n) if not _is_valid_pack(mdir / f)]
     if missing:
         raise FileNotFoundError(
-            f"فایل‌های مدل TinyTranslate در {mdir} ناقص است ({', '.join(missing)}). ابتدا مدل‌ها را دانلود کنید."
+            f"فایل‌های مدل TinyTranslate برای جفت {src_n} → {tgt_n} ناقص است ({', '.join(missing)}). ابتدا از بخش مدیریت زبان‌ها این زبان را نصب کنید."
         )
     return bpath, mdir, src_n, tgt_n, beam_n, tone_n
 

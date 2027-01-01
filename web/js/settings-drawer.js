@@ -1,5 +1,5 @@
-/* Slide-over System Settings, Diagnostics, Gemini Keys, Global Glossary & Shortcuts Drawer */
-import { apiJson } from "./api.js";
+/* Slide-over System Settings, Language Model Manager, Diagnostics, Gemini Keys, Global Glossary & Shortcuts Drawer */
+import { apiJson, subscribeJob } from "./api.js";
 
 function esc(s) {
   return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -20,6 +20,10 @@ export class SettingsDrawer {
     this.settings = null;
     this.storage = null;
     this.ttsInfo = null;
+    this.catalog = null;
+    this.langQuery = "";
+    this.langFilter = "popular"; // popular | installed | all
+    this.installing = false;
 
     document.getElementById("closeSettingsBtn").addEventListener("click", () => this.close());
     this.backdrop.addEventListener("click", () => this.close());
@@ -34,18 +38,20 @@ export class SettingsDrawer {
   async open(tab = "system") {
     this.backdrop.classList.add("open");
     this.drawer.classList.add("open");
-    this.activeTab = ["system", "glossary", "shortcuts"].includes(tab) ? tab : "system";
+    this.activeTab = ["system", "languages", "glossary", "shortcuts"].includes(tab) ? tab : "system";
     this._updateTabButtons();
-    this.bodyEl.innerHTML = `<div class="section-desc">در حال بارگذاری تنظیمات...</div>`;
+    this.bodyEl.innerHTML = `<div class="section-desc">در حال بارگذاری...</div>`;
     try {
-      const [settings, storage, ttsInfo] = await Promise.all([
+      const [settings, storage, ttsInfo, catalog] = await Promise.all([
         apiJson("/api/settings"),
         apiJson("/api/system/storage"),
         apiJson("/api/tts/info"),
+        apiJson("/api/languages"),
       ]);
       this.settings = settings;
       this.storage = storage;
       this.ttsInfo = ttsInfo;
+      this.catalog = catalog;
       this._render();
     } catch (err) {
       this.bodyEl.innerHTML = `<div class="banner err">${esc(err.message)}</div>`;
@@ -64,13 +70,225 @@ export class SettingsDrawer {
 
   _render() {
     if (!this.settings) return;
-    if (this.activeTab === "glossary") {
+    if (this.activeTab === "languages") {
+      this._renderLanguages();
+    } else if (this.activeTab === "glossary") {
       this._renderGlossary();
     } else if (this.activeTab === "shortcuts") {
       this._renderShortcuts();
     } else {
       this._renderSystem();
     }
+  }
+
+  _renderLanguages() {
+    const cat = this.catalog || { languages: [], coreReady: false, vadReady: false, lidReady: false };
+    const allLangs = cat.languages || [];
+    const installedList = allLangs.filter((l) => l.translateInstalled || l.asrInstalled);
+    const popularList = allLangs.filter((l) => l.popular);
+    const q = this.langQuery.trim().toLowerCase();
+
+    let visible = allLangs;
+    if (q) {
+      visible = allLangs.filter(
+        (l) =>
+          l.faName.toLowerCase().includes(q) ||
+          l.enName.toLowerCase().includes(q) ||
+          l.native.toLowerCase().includes(q) ||
+          l.code.toLowerCase().includes(q)
+      );
+    } else if (this.langFilter === "installed") {
+      visible = installedList;
+    } else if (this.langFilter === "popular") {
+      visible = popularList;
+    }
+
+    this.bodyEl.innerHTML = `
+      <div class="settings-stack">
+        <div class="settings-group">
+          <div class="row-between">
+            <div>
+              <h3 class="tr-subhead">مدیریت مدل‌های زبانی آفلاین (${allLangs.length} زبان)</h3>
+              <p class="section-desc">هر زبان با یک کلیک شامل مدل ترجمه (~۱۸MB) و مدل گفتار ASR (~۳۲MB) نصب یا حذف می‌شود.</p>
+            </div>
+          </div>
+
+          <div class="sys-grid">
+            <div class="sys-row">
+              <span>هسته مشترک TinyTranslate + Silero VAD</span>
+              ${statusBadge(Boolean(cat.coreReady && cat.vadReady), "آماده", "نصب خودکار با اولین زبان")}
+            </div>
+            <div class="sys-row">
+              <span>تشخیص خودکار زبان صوت (TinyLID · 3.8MB)</span>
+              <div class="row" style="gap:6px;">
+                ${statusBadge(Boolean(cat.lidReady), "آماده", "نصب‌نشده")}
+                ${!cat.lidReady ? `<button type="button" class="btn sm primary" id="installLidBtn" ${this.installing ? "disabled" : ""}>نصب TinyLID</button>` : ""}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="langMgrProgWrap" class="prog-box" style="display:none;">
+          <div class="row-between">
+            <span id="langMgrProgStage" style="font-size:12.5px;font-weight:600;"></span>
+            <div class="row">
+              <span class="mono" id="langMgrProgPct" style="font-size:12px;color:var(--ink-3);">0%</span>
+              <button type="button" class="btn sm danger" id="langMgrCancelBtn">لغو</button>
+            </div>
+          </div>
+          <div class="prog-track"><div class="prog-fill" id="langMgrProgFill"></div></div>
+        </div>
+
+        <div class="settings-group">
+          <input type="search" id="langSearchInp" class="input" placeholder="جستجوی زبان (مثلاً آلمانی، عربی، ترکی، German، de)..." value="${esc(this.langQuery)}" />
+          <div class="row" style="gap:6px;">
+            <button type="button" class="qa-pill ${!q && this.langFilter === "popular" ? "active" : ""}" data-lang-filter="popular">پرکاربرد (${popularList.length})</button>
+            <button type="button" class="qa-pill ${!q && this.langFilter === "installed" ? "active" : ""}" data-lang-filter="installed">نصب‌شده (${installedList.length})</button>
+            <button type="button" class="qa-pill ${!q && this.langFilter === "all" ? "active" : ""}" data-lang-filter="all">همه زبان‌ها (${allLangs.length})</button>
+          </div>
+        </div>
+
+        <div class="lang-mgr-list">
+          ${!visible.length ? `<div class="section-desc">زبانی با این فیلتر یافت نشد.</div>` : visible.map((l) => {
+            const fullyReady = l.translateInstalled && (!l.asrSupported || l.asrInstalled);
+            const anyInstalled = l.translateInstalled || l.asrInstalled;
+            const asrTag = !l.asrSupported
+              ? `<span class="lang-pill-tag">فقط ترجمه متن/زیرنویس</span>`
+              : l.asrInstalled
+                ? `<span class="lang-pill-tag ok">گفتار ASR: ${esc(l.asrInstalledModel)} (${l.asrDiskMb} MB)</span>`
+                : `<span class="lang-pill-tag">گفتار ASR: ${esc(l.asrModel)} (~${l.asrMb} MB)</span>`;
+            const trTag = l.translateInstalled
+              ? `<span class="lang-pill-tag ok">ترجمه: آماده (${l.translateDiskMb} MB)</span>`
+              : `<span class="lang-pill-tag">ترجمه: ~${l.translateMb} MB</span>`;
+            return `
+              <div class="lang-mgr-row ${fullyReady ? "installed" : ""}">
+                <div class="lang-mgr-info">
+                  <div class="lang-mgr-title">
+                    <span>${esc(l.faName)}</span>
+                    <span style="font-size:12px;color:var(--ink-3);font-weight:500;">${esc(l.native !== l.faName ? l.native : l.enName)}</span>
+                    <span class="lang-code-badge">${esc(l.code)}</span>
+                    ${l.rtl ? `<span class="lang-code-badge">RTL</span>` : ""}
+                  </div>
+                  <div class="lang-mgr-badges">${trTag}${asrTag}</div>
+                </div>
+                <div class="lang-mgr-actions">
+                  ${!l.translateInstalled && l.asrSupported && !l.asrInstalled ? `
+                    <button type="button" class="btn sm primary" data-inst-full="${esc(l.code)}" ${this.installing ? "disabled" : ""}>نصب کامل</button>
+                    <button type="button" class="btn sm ghost" data-inst-tr="${esc(l.code)}" ${this.installing ? "disabled" : ""}>فقط ترجمه</button>
+                  ` : ""}
+                  ${!l.translateInstalled && (!l.asrSupported || l.asrInstalled) ? `
+                    <button type="button" class="btn sm primary" data-inst-tr="${esc(l.code)}" ${this.installing ? "disabled" : ""}>+ ترجمه</button>
+                  ` : ""}
+                  ${l.translateInstalled && l.asrSupported && !l.asrInstalled ? `
+                    <button type="button" class="btn sm" data-inst-asr="${esc(l.code)}" ${this.installing ? "disabled" : ""}>+ گفتار ASR</button>
+                  ` : ""}
+                  ${anyInstalled ? `
+                    <button type="button" class="btn sm ghost danger" data-del-lang="${esc(l.code)}" ${this.installing ? "disabled" : ""} title="حذف فایل‌های مدل این زبان برای آزادسازی فضا">حذف</button>
+                  ` : ""}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    `;
+
+    const runInstall = async (payload, okMsg) => {
+      if (this.installing) return;
+      this.installing = true;
+      const wrap = this.bodyEl.querySelector("#langMgrProgWrap");
+      const stageEl = this.bodyEl.querySelector("#langMgrProgStage");
+      const pctEl = this.bodyEl.querySelector("#langMgrProgPct");
+      const fillEl = this.bodyEl.querySelector("#langMgrProgFill");
+      const cancelBtn = this.bodyEl.querySelector("#langMgrCancelBtn");
+      if (wrap) wrap.style.display = "flex";
+      if (stageEl) stageEl.textContent = "در حال شروع دانلود...";
+      if (fillEl) fillEl.style.width = "3%";
+      try {
+        const { jobId } = await apiJson("/api/languages/install", { method: "POST", body: payload });
+        if (cancelBtn) {
+          cancelBtn.onclick = () => apiJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }).catch(() => {});
+        }
+        const res = await subscribeJob(jobId, (u) => {
+          const p = Number(u.progress || 0);
+          if (stageEl) stageEl.textContent = u.stage || "";
+          if (pctEl) pctEl.textContent = `${p}%`;
+          if (fillEl) fillEl.style.width = `${p}%`;
+        });
+        this.catalog = res.catalog || (await apiJson("/api/languages"));
+        this.storage = await apiJson("/api/system/storage");
+        await this.handlers.onSettingsUpdated();
+        this.handlers.onToast(okMsg, "ok");
+      } catch (err) {
+        this.handlers.onToast(err.message, "err");
+      } finally {
+        this.installing = false;
+        this._renderLanguages();
+      }
+    };
+
+    const searchInp = this.bodyEl.querySelector("#langSearchInp");
+    searchInp?.addEventListener("input", () => {
+      const pos = searchInp.selectionStart || searchInp.value.length;
+      this.langQuery = searchInp.value;
+      this._renderLanguages();
+      const refreshed = this.bodyEl.querySelector("#langSearchInp");
+      if (refreshed) {
+        refreshed.focus();
+        refreshed.setSelectionRange(pos, pos);
+      }
+    });
+
+    this.bodyEl.querySelectorAll("[data-lang-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.langQuery = "";
+        this.langFilter = btn.dataset.langFilter;
+        this._renderLanguages();
+      });
+    });
+
+    this.bodyEl.querySelector("#installLidBtn")?.addEventListener("click", () => {
+      runInstall({ langs: [], includeTranslate: false, includeAsr: false, includeLid: true }, "مدل تشخیص خودکار زبان صوت (TinyLID) نصب شد");
+    });
+
+    this.bodyEl.querySelectorAll("[data-inst-full]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.instFull;
+        runInstall({ langs: [code], includeTranslate: true, includeAsr: true }, `مدل‌های کامل زبان «${code}» نصب شدند`);
+      });
+    });
+    this.bodyEl.querySelectorAll("[data-inst-tr]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.instTr;
+        runInstall({ langs: [code], includeTranslate: true, includeAsr: false }, `مدل ترجمه زبان «${code}» نصب شد`);
+      });
+    });
+    this.bodyEl.querySelectorAll("[data-inst-asr]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.instAsr;
+        runInstall({ langs: [code], includeTranslate: false, includeAsr: true }, `مدل گفتار (ASR) زبان «${code}» نصب شد`);
+      });
+    });
+    this.bodyEl.querySelectorAll("[data-del-lang]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.dataset.delLang;
+        const info = allLangs.find((x) => x.code === code);
+        const shared = info && info.asrInstalledModel && (info.asrSharedWith || []).length > 1
+          ? `\nتوجه: مدل گفتار ${info.asrInstalledModel} بین زبان‌های (${info.asrSharedWith.join(", ")}) مشترک است و حذف خواهد شد.`
+          : "";
+        if (!window.confirm(`آیا از حذف فایل‌های مدل «${info?.faName || code}» برای آزادسازی فضا مطمئن هستید؟${shared}`)) return;
+        try {
+          const res = await apiJson(`/api/languages/${encodeURIComponent(code)}?kind=all`, { method: "DELETE" });
+          this.catalog = res.catalog;
+          this.storage = await apiJson("/api/system/storage");
+          await this.handlers.onSettingsUpdated();
+          this.handlers.onToast(`مدل‌های «${info?.faName || code}» حذف شدند (${res.freed_mb} MB آزاد شد)`, "ok");
+          this._renderLanguages();
+        } catch (err) {
+          this.handlers.onToast(err.message, "err");
+        }
+      });
+    });
   }
 
   _renderSystem() {

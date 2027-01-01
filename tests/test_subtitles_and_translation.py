@@ -220,7 +220,7 @@ def test_tinytranslate_status_and_validation(tmp_path: Path):
     assert st["pair_ready"] == {"en->fa": False, "fa->en": False}
 
     with pytest.raises(ValueError):
-        translate_text(tmp_path, "hello", src="de", tgt="fa")
+        translate_text(tmp_path, "hello", src="xx", tgt="fa")
 
 
 def test_translation_store_settings_and_cleanup(tmp_path: Path):
@@ -389,3 +389,112 @@ def test_live_ffmpeg_probe_and_hardsub_softsub(tmp_path: Path):
     soft = export_subtitled_video(vid, cues, tmp_path / "out", ROOT_DIR / "assets" / "fonts", mode="softsub")
     assert Path(hard["file"]).stat().st_size > 1000
     assert Path(soft["file"]).stat().st_size > 1000
+
+
+def test_multilingual_catalog_text_detection_and_model_delete(tmp_path: Path):
+    from server.languages import (
+        ASR_MODELS,
+        LANGUAGES,
+        best_asr_model_for_lang,
+        detect_text_language,
+        is_rtl_lang,
+        normalize_lang_code,
+    )
+    from server.tinyasr_bridge import delete_asr_model
+    from server.tinytranslate_bridge import delete_translate_lang, pack_files_for_lang
+
+    assert len(LANGUAGES) == 82
+    assert len(ASR_MODELS) == 38
+    assert normalize_lang_code("uz-Cyrl") == "uz"
+    assert normalize_lang_code("ku-Sorani") == "ku"
+    assert is_rtl_lang("fa") and is_rtl_lang("ar") and is_rtl_lang("he") and is_rtl_lang("ur")
+    assert not is_rtl_lang("de") and not is_rtl_lang("en")
+
+    assert best_asr_model_for_lang("de") == "fr-de"
+    assert best_asr_model_for_lang("tr") == "tr-az"
+    assert best_asr_model_for_lang("ar") == "ar"
+    assert best_asr_model_for_lang("fa", installed_models=["en-fa"]) == "en-fa"
+    assert best_asr_model_for_lang("fa", installed_models=["fa", "en-fa"]) == "fa"
+
+    # Multi-script & European text detection
+    assert detect_text_language("سلام، این یک آزمایش فارسی است.") == "fa"
+    assert detect_text_language("مرحبا بكم في هذه القناة العربية الجديدة") == "ar"
+    assert detect_text_language("Das ist ein sehr guter Film für die ganze Familie.") == "de"
+    assert detect_text_language("Bonjour, nous sommes heureux de vous voir dans cette vidéo.") == "fr"
+    assert detect_text_language("Привет мир, это тест распознавания русского языка.") == "ru"
+    assert detect_text_language("こんにちは、これは日本語のテストです。") == "ja"
+    assert detect_text_language("안녕하세요, 한국어 테스트입니다.") == "ko"
+    assert detect_text_language("你好世界，这是一个中文测试。") == "zh"
+    assert detect_text_language("Bu çok güzel bir video için teşekkürler.") == "tr"
+
+    # Safe deletion of installed language packs (never deletes core.ttpack)
+    tr_dir = tmp_path / "data" / "models" / "tinytranslate"
+    tr_dir.mkdir(parents=True, exist_ok=True)
+    (tr_dir / "core.ttpack").write_bytes(b"0" * 120_000)
+    for fn in pack_files_for_lang("de"):
+        (tr_dir / fn).write_bytes(b"1" * 120_000)
+    del_tr = delete_translate_lang(tmp_path, "de")
+    assert del_tr["removedFiles"] == 3
+    assert (tr_dir / "core.ttpack").is_file()
+
+    asr_dir = tmp_path / "data" / "models" / "tinyasr"
+    asr_dir.mkdir(parents=True, exist_ok=True)
+    (asr_dir / "silero_vad.onnx").write_bytes(b"v" * 120_000)
+    (asr_dir / "fr-de.tzf").write_bytes(b"a" * 120_000)
+    del_asr = delete_asr_model(tmp_path, "fr-de")
+    assert del_asr["removedFiles"] == 1
+    assert (asr_dir / "silero_vad.onnx").is_file()
+
+
+def test_languages_catalog_api_endpoint(tmp_path: Path):
+    srv = create_server("127.0.0.1", 0, root_dir=ROOT_DIR, data_root=tmp_path)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        code, cat = _req(base, "GET", "/api/languages")
+        assert code == 200
+        assert len(cat["languages"]) == 82
+        codes = {l["code"]: l for l in cat["languages"]}
+        assert codes["de"]["asrModel"] == "fr-de"
+        assert codes["ar"]["rtl"] is True
+        assert codes["fa"]["translateInstalled"] is True
+    finally:
+        srv.shutdown()
+
+
+def test_live_tinylid_spoken_language_detection(tmp_path: Path):
+    """Live test: synthesize real English speech locally via OS TTS (no network) and detect via native TinyLID."""
+    import os
+    from server.tinyasr_bridge import detect_audio_language, get_asr_status
+
+    st = get_asr_status(ROOT_DIR)
+    if not st["binary_ready"] or not st["lid_ready"]:
+        pytest.skip("tinyasr-cli or tinylid.bin not installed yet")
+
+    sample_wav = tmp_path / "english_speech.wav"
+    if os.name == "nt":
+        ps = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.SetOutputToWaveFile('{sample_wav}'); "
+            "$s.Speak('Hello everyone, welcome to Offline Subtitle Studio. "
+            "Today we are testing automatic offline spoken language identification with Whisper neural encoders.'); "
+            "$s.Dispose();"
+        )
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+        if proc.returncode != 0 or not sample_wav.is_file():
+            pytest.skip("Windows SpeechSynthesizer unavailable in this environment")
+        det = detect_audio_language(ROOT_DIR, sample_wav, top_k=3, threads=4, auto_download_lid=False)
+        assert det["language"] == "en", f"Expected 'en', got: {det}"
+        assert det["confidence"] > 0.7
+        assert len(det["top"]) >= 1
+    else:
+        # Fallback: verify CLI executes cleanly on synthetic 2s audio
+        sr = 16000
+        tone = (np.sin(2 * np.pi * 300 * np.linspace(0, 2.0, sr * 2, endpoint=False)) * 0.2).astype(np.float32)
+        sf.write(str(sample_wav), tone, sr)
+        det = detect_audio_language(ROOT_DIR, sample_wav, top_k=3, threads=4, auto_download_lid=False)
+        assert "top" in det and det["duration_s"] >= 1.9
+

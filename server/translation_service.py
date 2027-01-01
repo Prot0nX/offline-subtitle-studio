@@ -17,6 +17,14 @@ from server.glossary import (
     unmask_batch_with_glossary,
     unmask_text_with_glossary,
 )
+from server.languages import (
+    ASR_MODELS,
+    best_asr_model_for_lang,
+    default_target_for,
+    get_lang_info,
+    list_all_languages,
+    normalize_lang_code,
+)
 from server.pokka_bridge import PokkaBridge
 from server.settings_store import SettingsStore
 from server.subtitles import (
@@ -31,8 +39,20 @@ from server.subtitles import (
     probe_media,
     words_to_cues,
 )
-from server.tinyasr_bridge import get_asr_status, transcribe_audio
-from server.tinytranslate_bridge import get_translate_status, translate_batch, translate_text
+from server.tinyasr_bridge import (
+    delete_asr_model,
+    detect_audio_language,
+    download_models,
+    get_asr_status,
+    transcribe_audio,
+)
+from server.tinytranslate_bridge import (
+    delete_translate_lang,
+    download_translate_models,
+    get_translate_status,
+    translate_batch,
+    translate_text,
+)
 from server.translations_store import TranslationStore
 from server.url_importer import download_url_into_session
 
@@ -88,6 +108,203 @@ class TranslationService:
         if sess is None:
             raise LookupError("جلسه ترجمه پیدا نشد")
         return sess
+
+    # ===== MULTI-LANGUAGE CATALOG & MODEL MANAGEMENT =====
+    def get_language_catalog(self) -> dict[str, Any]:
+        """Return all 82 languages enriched with live TinyTranslate, TinyASR & TinyLID install states."""
+        tr_st = get_translate_status(self.root_dir)
+        asr_st = get_asr_status(self.root_dir)
+        tr_inst = set(tr_st.get("installed_langs") or [])
+        asr_inst = set(asr_st.get("installed_models") or [])
+        tr_sizes = tr_st.get("lang_sizes_mb") or {}
+        asr_sizes = asr_st.get("model_sizes_mb") or {}
+
+        items: list[dict[str, Any]] = []
+        for info in list_all_languages():
+            code = info["code"]
+            tr_ok = code in tr_inst
+            installed_asr_model = next((m for m in info["asrModels"] if m in asr_inst), None)
+            asr_ok = installed_asr_model is not None
+            items.append(
+                {
+                    **info,
+                    "translateInstalled": tr_ok,
+                    "translateDiskMb": tr_sizes.get(code, 0.0),
+                    "asrInstalled": asr_ok,
+                    "asrInstalledModel": installed_asr_model,
+                    "asrDiskMb": asr_sizes.get(installed_asr_model, 0.0) if installed_asr_model else 0.0,
+                    "asrSharedWith": ASR_MODELS[installed_asr_model]["langs"] if installed_asr_model else (
+                        ASR_MODELS[info["asrModel"]]["langs"] if info["asrModel"] else []
+                    ),
+                }
+            )
+        return {
+            "languages": items,
+            "coreReady": bool(tr_st.get("core_ready")),
+            "vadReady": bool(asr_st.get("vad_ready")),
+            "lidReady": bool(asr_st.get("lid_ready")),
+            "translateBinaryReady": bool(tr_st.get("binary_ready")),
+            "asrBinaryReady": bool(asr_st.get("binary_ready")),
+            "installedTranslateCount": len(tr_inst),
+            "installedAsrModelCount": len(asr_inst),
+        }
+
+    def install_language_packs(
+        self,
+        langs: list[str],
+        include_translate: bool = True,
+        include_asr: bool = True,
+        include_lid: bool = False,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+        cancel_ev: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Install TinyTranslate language packs and/or matching TinyASR models in a single tracked job."""
+        clean_langs: list[str] = []
+        for raw in langs or []:
+            code = normalize_lang_code(raw, default="")
+            if code and code not in clean_langs:
+                clean_langs.append(code)
+
+        asr_st = get_asr_status(self.root_dir)
+        asr_keys: list[str] = []
+        if include_lid:
+            asr_keys.append("lid")
+        if include_asr:
+            for code in clean_langs:
+                mk = best_asr_model_for_lang(code, asr_st.get("installed_models"))
+                if mk and mk not in asr_keys:
+                    asr_keys.append(mk)
+
+        do_tr = include_translate and len(clean_langs) > 0
+        do_asr = len(asr_keys) > 0
+        if not do_tr and not do_asr:
+            return {"catalog": self.get_language_catalog()}
+
+        if do_tr:
+            def _tr_emit(u: dict[str, Any]) -> None:
+                if emit:
+                    p = int(u.get("progress") or 0)
+                    scaled = int(p * 0.5) if do_asr else p
+                    emit({"stage": f"مدل ترجمه: {u.get('stage', '')}", "progress": scaled})
+
+            download_translate_models(
+                self.root_dir,
+                langs=clean_langs,
+                on_progress=_tr_emit,
+                cancel_event=cancel_ev,
+            )
+
+        if do_asr:
+            def _asr_emit(u: dict[str, Any]) -> None:
+                if emit:
+                    p = int(u.get("progress") or 0)
+                    scaled = (50 + int(p * 0.5)) if do_tr else p
+                    emit({"stage": f"مدل گفتار (ASR): {u.get('stage', '')}", "progress": scaled})
+
+            download_models(
+                self.root_dir,
+                models=asr_keys,
+                on_progress=_asr_emit,
+                cancel_event=cancel_ev,
+            )
+
+        if emit:
+            emit({"stage": "نصب مدل‌ها کامل شد", "progress": 100})
+        return {"catalog": self.get_language_catalog()}
+
+    def delete_language_packs(self, lang: str, kind: str = "all") -> dict[str, Any]:
+        """Remove installed Translate pack and/or ASR model for `lang` to reclaim disk space."""
+        code = normalize_lang_code(lang, default="")
+        if not code:
+            raise ValueError(f"کد زبان نامعتبر است: {lang}")
+
+        freed_mb = 0.0
+        removed_files = 0
+        kind_l = str(kind or "all").lower()
+
+        if kind_l in ("all", "translate"):
+            r_tr = delete_translate_lang(self.root_dir, code)
+            freed_mb += float(r_tr["freed_mb"])
+            removed_files += int(r_tr["removedFiles"])
+
+        if kind_l in ("all", "asr"):
+            asr_st = get_asr_status(self.root_dir)
+            inst_set = set(asr_st.get("installed_models") or [])
+            info = get_lang_info(code)
+            for mk in info["asrModels"]:
+                if mk in inst_set:
+                    r_asr = delete_asr_model(self.root_dir, mk)
+                    freed_mb += float(r_asr["freed_mb"])
+                    removed_files += int(r_asr["removedFiles"])
+
+        return {
+            "lang": code,
+            "kind": kind_l,
+            "removedFiles": removed_files,
+            "freed_mb": round(freed_mb, 2),
+            "catalog": self.get_language_catalog(),
+        }
+
+    def detect_media_language(self, session_id: str, auto_apply: bool = True) -> dict[str, Any]:
+        """Run TinyLID + Silero VAD on the session's uploaded video/audio and return readiness state."""
+        sess = self._require_session(session_id)
+        media = sess.get("media") or {}
+        stored = str(media.get("storedFile") or "").strip()
+        if not stored:
+            raise ValueError("ابتدا یک فایل ویدیو یا صوت بارگذاری کنید.")
+        sdir = self.store.session_dir(session_id)
+        media_path = (sdir / stored).resolve()
+        media_path.relative_to(sdir)
+        if not media_path.is_file():
+            raise FileNotFoundError("فایل رسانه روی دیسک یافت نشد.")
+
+        det = detect_audio_language(
+            self.root_dir,
+            media_path,
+            top_k=4,
+            threads=self._active_threads() or 4,
+            auto_download_lid=True,
+        )
+        detected_code = det.get("language") or ""
+
+        sess = self._require_session(session_id)
+        sess.setdefault("media", {})
+        sess["media"]["detectedLang"] = detected_code
+        sess["media"]["detectedConfidence"] = det.get("confidence", 0.0)
+        sess["media"]["detectedPercent"] = det.get("percent", 0)
+        sess["media"]["detectedTop"] = det.get("top") or []
+
+        if auto_apply and detected_code:
+            sess["sourceLang"] = detected_code
+            if sess.get("targetLang") == detected_code or not sess.get("targetLang"):
+                sess["targetLang"] = default_target_for(detected_code)
+            asr_st_now = get_asr_status(self.root_dir)
+            sess["asrModel"] = best_asr_model_for_lang(detected_code, asr_st_now.get("installed_models")) or ""
+
+        saved = self.store.save(session_id, sess)
+
+        src = normalize_lang_code(saved.get("sourceLang"), default="en")
+        tgt = normalize_lang_code(saved.get("targetLang"), default=default_target_for(src))
+        asr_st = get_asr_status(self.root_dir)
+        tr_st = get_translate_status(self.root_dir)
+        asr_model = best_asr_model_for_lang(src, asr_st.get("installed_models"))
+        asr_ready = bool(asr_model and (asr_st.get("model_ready") or {}).get(asr_model, False))
+        tr_ready = bool((tr_st.get("pair_ready") or {}).get(f"{src}->{tgt}", False))
+        missing_tr_langs = [l for l in (src, tgt) if l not in set(tr_st.get("installed_langs") or [])]
+
+        return {
+            "session": saved,
+            "detection": det,
+            "readiness": {
+                "sourceLang": src,
+                "targetLang": tgt,
+                "asrSupported": asr_model is not None,
+                "asrModel": asr_model,
+                "asrReady": asr_ready,
+                "translateReady": tr_ready,
+                "missingTranslateLangs": missing_tr_langs,
+            },
+        }
 
     def save_streamed_media(
         self,
@@ -177,8 +394,8 @@ class TranslationService:
             raise ValueError("هیچ خط زیرنویس معتبری در فایل یافت نشد.")
 
         sample_text = "\n".join(c["sourceText"] for c in cues[:30])
-        detected = detect_language(sample_text)
-        target = "en" if detected == "fa" else "fa"
+        detected = normalize_lang_code(detect_language(sample_text), default="en")
+        target = default_target_for(detected)
 
         sess["inputType"] = "subtitle"
         sess["sourceLang"] = detected
@@ -265,22 +482,36 @@ class TranslationService:
         if not media_path.is_file():
             raise FileNotFoundError("فایل رسانه روی دیسک یافت نشد (ممکن است پاک‌سازی شده باشد).")
 
-        src_lang = "fa" if sess.get("sourceLang") == "fa" else "en"
-        tgt_lang = "en" if src_lang == "fa" else "fa"
-        asr_model = "en-fa" if src_lang == "en" else (sess.get("asrModel") if sess.get("asrModel") in ("fa", "en-fa") else "fa")
+        src_lang = normalize_lang_code(sess.get("sourceLang"), default="en")
+        tgt_lang = normalize_lang_code(sess.get("targetLang"), default=default_target_for(src_lang))
+        if src_lang == tgt_lang:
+            tgt_lang = default_target_for(src_lang)
 
         asr_st = get_asr_status(self.root_dir)
+        req_model = str(sess.get("asrModel") or "").strip()
+        if req_model in ASR_MODELS and src_lang in ASR_MODELS[req_model]["langs"] and (asr_st.get("model_ready") or {}).get(req_model, False):
+            asr_model = req_model
+        else:
+            asr_model = best_asr_model_for_lang(src_lang, asr_st.get("installed_models"))
+
+        if not asr_model:
+            info = get_lang_info(src_lang)
+            raise RuntimeError(f"مدل تشخیص گفتار (TinyASR) برای زبان «{info['faName']} ({src_lang})» موجود نیست.")
+
         if not (asr_st.get("model_ready") or {}).get(asr_model, False):
+            info = get_lang_info(src_lang)
             raise RuntimeError(
-                f"مدل آفلاین TinyASR ({asr_model}) آماده نیست. ابتدا از نوار بالا دکمه TinyASR را برای نصب مدل بزنید."
+                f"مدل آفلاین گفتار برای «{info['faName']}» ({asr_model}.tzf) نصب نیست. از بخش مدیریت زبان‌ها آن را نصب کنید."
             )
 
         if also_translate:
             tr_st = get_translate_status(self.root_dir)
             pair_key = f"{src_lang}->{tgt_lang}"
             if not (tr_st.get("pair_ready") or {}).get(pair_key, False):
+                s_info = get_lang_info(src_lang)
+                t_info = get_lang_info(tgt_lang)
                 raise RuntimeError(
-                    f"مدل آفلاین TinyTranslate ({pair_key}) آماده نیست. ابتدا از نوار بالا مدل‌های TinyTranslate را نصب کنید."
+                    f"مدل آفلاین ترجمه برای «{s_info['faName']} ← {t_info['faName']}» نصب نیست. ابتدا از بخش مدیریت زبان‌ها آن را نصب کنید."
                 )
 
         if emit:
@@ -377,8 +608,10 @@ class TranslationService:
     ) -> dict[str, Any]:
         """Translate all cues, a subset of cues, or plain text in one model load."""
         sess = self._require_session(session_id)
-        src_lang = "fa" if sess.get("sourceLang") == "fa" else "en"
-        tgt_lang = "en" if src_lang == "fa" else "fa"
+        src_lang = normalize_lang_code(sess.get("sourceLang"), default="en")
+        tgt_lang = normalize_lang_code(sess.get("targetLang"), default=default_target_for(src_lang))
+        if src_lang == tgt_lang:
+            tgt_lang = default_target_for(src_lang)
         beam = int(sess.get("beam") or 4)
         tone = str(sess.get("tone") or "neutral")
         is_html = bool(sess.get("preserveHtml", True))
@@ -386,8 +619,10 @@ class TranslationService:
         tr_st = get_translate_status(self.root_dir)
         pair_key = f"{src_lang}->{tgt_lang}"
         if not (tr_st.get("pair_ready") or {}).get(pair_key, False):
+            s_info = get_lang_info(src_lang)
+            t_info = get_lang_info(tgt_lang)
             raise RuntimeError(
-                f"مدل آفلاین TinyTranslate ({pair_key}) آماده نیست. ابتدا مدل‌ها را از نوار بالا نصب کنید."
+                f"مدل آفلاین ترجمه برای «{s_info['faName']} ← {t_info['faName']}» نصب نیست. ابتدا از مدیریت زبان‌ها نصب کنید."
             )
 
         cues = sess.get("cues") or []
@@ -463,8 +698,10 @@ class TranslationService:
         if cue_index < 0 or cue_index >= len(cues):
             raise IndexError("شماره خط زیرنویس نامعتبر است.")
 
-        src_lang = "fa" if sess.get("sourceLang") == "fa" else "en"
-        tgt_lang = "en" if src_lang == "fa" else "fa"
+        src_lang = normalize_lang_code(sess.get("sourceLang"), default="en")
+        tgt_lang = normalize_lang_code(sess.get("targetLang"), default=default_target_for(src_lang))
+        if src_lang == tgt_lang:
+            tgt_lang = default_target_for(src_lang)
         preserve_html = bool(sess.get("preserveHtml", True))
         masked_txt, token_map, used_glossary = mask_text_with_glossary(
             str(cues[cue_index].get("sourceText") or ""),
@@ -509,7 +746,7 @@ class TranslationService:
             raise FileNotFoundError("فایل ویدیوی خام دیگر روی دیسک موجود نیست.")
 
         vcfg = sess.get("videoExportConfig") or {}
-        tgt_lang = "fa" if sess.get("targetLang") != "en" else "en"
+        tgt_lang = normalize_lang_code(sess.get("targetLang"), default="fa")
         res = export_subtitled_video(
             video_path=video_path,
             cues=cues,
@@ -579,9 +816,9 @@ class TranslationService:
 
         grabbed_cues = res.get("cues") or []
         if grabbed_cues:
-            det = res.get("detectedLang") or "en"
-            latest["sourceLang"] = "fa" if det == "fa" else "en"
-            latest["targetLang"] = "en" if latest["sourceLang"] == "fa" else "fa"
+            det = normalize_lang_code(res.get("detectedLang"), default="en")
+            latest["sourceLang"] = det
+            latest["targetLang"] = default_target_for(det)
             latest["cues"] = grabbed_cues
             latest["sourceText"] = format_plain_text(grabbed_cues, mode="source")
             latest["translatedText"] = ""
@@ -616,8 +853,13 @@ class TranslationService:
 
         cues = sess.get("cues") or []
         dcfg = sess.get("dubConfig") or {}
-        tgt_lang = "en" if sess.get("targetLang") == "en" else "fa"
-        engine = "gemini" if str(dcfg.get("engine") or "pokka").lower() == "gemini" else "pokka"
+        tgt_lang = normalize_lang_code(sess.get("targetLang"), default="fa")
+        req_engine = str(dcfg.get("engine") or ("pokka" if tgt_lang in ("fa", "en") else "gemini")).lower()
+        if req_engine == "pokka" and tgt_lang not in ("fa", "en"):
+            raise ValueError(
+                f"موتور آفلاین Pokka فقط زبان‌های فارسی و انگلیسی را پشتیبانی می‌کند. برای دوبله به «{get_lang_info(tgt_lang)['faName']}» موتور Gemini آنلاین را انتخاب کنید."
+            )
+        engine = "gemini" if req_engine == "gemini" else "pokka"
         voice = str(dcfg.get("voice") or ("Sadaltager" if engine == "gemini" else tgt_lang))
         profile_id = str(dcfg.get("profileId") or "builtin-dub")
         original_gain = max(0.0, min(0.8, float(dcfg.get("originalGain", 0.15))))
