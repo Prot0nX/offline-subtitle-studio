@@ -21,6 +21,7 @@ from server.batch_queue import BatchQueueManager
 from server.ffmpeg_util import find_ffmpeg_exe
 from server.jobs import JobManager
 from server.languages import default_target_for, normalize_lang_code
+from server.live_captions import LiveCaptionsManager, list_audio_devices
 from server.pokka_bridge import PokkaBridge
 from server.settings_store import SettingsStore
 from server.subtitles import detect_language
@@ -66,6 +67,7 @@ class StudioContext:
             pokka=self.pokka,
         )
         self.batch = BatchQueueManager(self.translations, self.translator)
+        self.live = LiveCaptionsManager(self.root_dir, self.settings, self.translations, self.translator)
 
 
 # ===== HTTP HANDLER =====
@@ -193,6 +195,30 @@ def _make_handler(ctx: StudioContext):
                 if q is not None:
                     ctx.jobs.unsubscribe(job_id, q)
 
+        def _handle_live_sse(self) -> None:
+            snap, q = ctx.live.subscribe()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            try:
+                self.wfile.write(f"data: {json.dumps(snap, ensure_ascii=False)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                while True:
+                    try:
+                        item = q.get(timeout=12.0)
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        continue
+                    self.wfile.write(f"data: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                ctx.live.unsubscribe(q)
+
         def do_GET(self) -> None:
             path = unquote(urlparse(self.path).path)
 
@@ -270,6 +296,31 @@ def _make_handler(ctx: StudioContext):
                 self._send_json(ctx.batch.snapshot())
                 return
 
+            if path == "/api/live/devices":
+                self._send_json(list_audio_devices())
+                return
+
+            if path == "/api/live/status":
+                self._send_json(ctx.live.snapshot())
+                return
+
+            if path == "/api/live/events":
+                self._handle_live_sse()
+                return
+
+            if path == "/api/live/export.srt":
+                qs = parse_qs(urlparse(self.path).query)
+                mode = (qs.get("mode") or ["translated"])[0]
+                srt_body = ctx.live.export_srt(mode=mode).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/x-subrip; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="live_captions_{mode}.srt"')
+                self.send_header("Content-Length", str(len(srt_body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(srt_body)
+                return
+
             if path == "/api/translations":
                 self._send_json({"sessions": ctx.translations.list_sessions()})
                 return
@@ -325,6 +376,11 @@ def _make_handler(ctx: StudioContext):
                     if "pokkaDir" in payload:
                         ctx.pokka.reload_pokka_dir(saved["pokkaDir"])
                     self._send_json({"settings": ctx.settings.public_view(), "pokka": ctx.pokka.status()})
+                    return
+                if path == "/api/live/overlay/config":
+                    payload = self._read_json()
+                    cfg = ctx.live.update_overlay_config(payload)
+                    self._send_json({"overlayConfig": cfg})
                     return
                 if path.startswith("/api/languages/"):
                     lang_code = path[len("/api/languages/") :].strip("/")
@@ -483,6 +539,67 @@ def _make_handler(ctx: StudioContext):
 
                 if path == "/api/batch/clear":
                     self._send_json(ctx.batch.clear_finished())
+                    return
+
+                if path == "/api/live/start":
+                    p = self._read_json()
+                    try:
+                        snap = ctx.live.start(
+                            source_lang=str(p.get("sourceLang", "en")),
+                            target_lang=str(p.get("targetLang", "fa")),
+                            device_id=str(p.get("deviceId", "default_loopback")),
+                            mode=str(p.get("mode", "fast")),
+                            auto_detect_lang=bool(p.get("autoDetectLang", False)),
+                            translate_enabled=bool(p.get("translateEnabled", True)),
+                            use_glossary=bool(p.get("useGlossary", True)),
+                            tone=str(p.get("tone", "neutral")),
+                            open_native_overlay=bool(p.get("openNativeOverlay", False)),
+                        )
+                        self._send_json(snap)
+                    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+                        self._send_json({"error": str(exc)}, status=400)
+                    return
+
+                if path == "/api/live/stop":
+                    p = self._read_json()
+                    self._send_json(ctx.live.stop(close_overlay=bool(p.get("closeOverlay", False))))
+                    return
+
+                if path == "/api/live/options":
+                    p = self._read_json()
+                    self._send_json(ctx.live.update_live_options(p))
+                    return
+
+                if path == "/api/live/detect-language":
+                    try:
+                        det = ctx.live.trigger_detect_language_now()
+                        self._send_json({"detection": det, "live": ctx.live.snapshot()})
+                    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+                        self._send_json({"error": str(exc)}, status=400)
+                    return
+
+                if path == "/api/live/clear":
+                    self._send_json(ctx.live.clear_transcript())
+                    return
+
+                if path == "/api/live/save-session":
+                    p = self._read_json()
+                    try:
+                        saved = ctx.live.save_to_session(title=str(p.get("title", "")))
+                        self._send_json({"session": saved})
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, status=400)
+                    return
+
+                if path == "/api/live/overlay/open":
+                    try:
+                        self._send_json(ctx.live.open_overlay())
+                    except RuntimeError as exc:
+                        self._send_json({"error": str(exc)}, status=400)
+                    return
+
+                if path == "/api/live/overlay/close":
+                    self._send_json(ctx.live.close_overlay())
                     return
 
                 if path == "/api/translations":
@@ -703,7 +820,9 @@ def create_server(
     data_root: Path | None = None,
 ) -> ThreadingHTTPServer:
     ctx = StudioContext(root_dir or ROOT_DIR, data_root=data_root)
-    return ThreadingHTTPServer((host, port), _make_handler(ctx))
+    srv = ThreadingHTTPServer((host, port), _make_handler(ctx))
+    srv.studio_ctx = ctx  # type: ignore[attr-defined]
+    return srv
 
 
 def main() -> None:
@@ -724,6 +843,10 @@ def main() -> None:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down Offline Subtitle Studio...")
+        try:
+            srv.studio_ctx.live.stop(close_overlay=True)  # type: ignore[attr-defined]
+        except Exception:
+            pass
         srv.shutdown()
 
 

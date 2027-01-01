@@ -116,6 +116,7 @@ class SettingsStore:
             "threads": _default_threads(),
             "glossary": [],
             "geminiKeys": [],
+            "liveOverlay": {},
         }
 
     def load(self) -> dict[str, Any]:
@@ -132,6 +133,8 @@ class SettingsStore:
                         base["glossary"] = _clean_glossary(saved["glossary"])
                     if "geminiKeys" in saved:
                         base["geminiKeys"] = _clean_gemini_keys(saved["geminiKeys"])
+                    if isinstance(saved.get("liveOverlay"), dict):
+                        base["liveOverlay"] = dict(saved["liveOverlay"])
             except Exception:
                 pass
         return base
@@ -162,6 +165,8 @@ class SettingsStore:
             cur["glossary"] = _clean_glossary(patch["glossary"])
         if "geminiKeys" in patch:
             cur["geminiKeys"] = _clean_gemini_keys(patch["geminiKeys"])
+        if "liveOverlay" in patch and isinstance(patch["liveOverlay"], dict):
+            cur["liveOverlay"] = dict(patch["liveOverlay"])
         self._write(cur)
         return cur
 

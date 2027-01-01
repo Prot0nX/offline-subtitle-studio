@@ -5,6 +5,7 @@ import {
   FileText,
   MonitorPlay,
   Plus,
+  Radio,
   Subtitles,
   Trash2,
   X,
@@ -29,10 +30,12 @@ export interface ActiveJobBanner {
 
 interface CommandBarProps {
   session: TranslationSession;
+  liveMode: boolean;
   catalog: LanguageCatalog | null;
   status: StudioStatus | null;
   activeJob: ActiveJobBanner | null;
   onChangeInputType: (next: InputType) => void;
+  onToggleLiveMode: (active: boolean) => void;
   onChangeSourceLang: (code: string) => void;
   onChangeTargetLang: (code: string) => void;
   onSwapLangs: () => void;
@@ -45,10 +48,12 @@ interface CommandBarProps {
 
 export function CommandBar({
   session,
+  liveMode,
   catalog,
   status,
   activeJob,
   onChangeInputType,
+  onToggleLiveMode,
   onChangeSourceLang,
   onChangeTargetLang,
   onSwapLangs,
@@ -113,14 +118,17 @@ export function CommandBar({
               { id: "text", label: "متن خام", Icon: FileText },
             ] as const
           ).map(({ id, label, Icon }) => {
-            const active = itype === id;
+            const active = !liveMode && itype === id;
             return (
               <button
                 key={id}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => onChangeInputType(id)}
+                onClick={() => {
+                  onToggleLiveMode(false);
+                  onChangeInputType(id);
+                }}
                 className={`pressable inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 text-[12.5px] font-semibold ${
                   active
                     ? "bg-accent text-accentink shadow-xs"
@@ -132,6 +140,20 @@ export function CommandBar({
               </button>
             );
           })}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={liveMode}
+            onClick={() => onToggleLiveMode(true)}
+            className={`pressable inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 text-[12.5px] font-semibold ${
+              liveMode
+                ? "bg-accent text-accentink shadow-xs"
+                : "text-ink2 hover:text-ink1"
+            }`}
+          >
+            <Radio className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>زیرنویس زنده</span>
+          </button>
         </div>
 
         {/* 82-Language Pair Bar */}

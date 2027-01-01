@@ -25,6 +25,7 @@ import { InspectorPanel } from "@/components/InspectorPanel";
 import { CueEditor } from "@/components/CueEditor";
 import { WaveformTimeline } from "@/components/WaveformTimeline";
 import { TextModeWorkspace } from "@/components/TextModeWorkspace";
+import { LiveCaptionsWorkspace } from "@/components/LiveCaptionsWorkspace";
 import { ArchiveDrawer } from "@/components/ArchiveDrawer";
 import { SettingsDrawer, type LangInstallProgress } from "@/components/SettingsDrawer";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/ConfirmDialog";
@@ -44,6 +45,7 @@ export default function App() {
   });
 
   // Drawers & Modals (mutually exclusive drawer state!)
+  const [liveMode, setLiveMode] = useState(false);
   const [openDrawer, setOpenDrawer] = useState<null | "archive" | "settings">(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("system");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("input");
@@ -913,10 +915,12 @@ export default function App() {
         <>
           <CommandBar
             session={session}
+            liveMode={liveMode}
             catalog={catalog}
             status={status}
             activeJob={activeJob}
             onChangeInputType={(inputType) => patchSession({ inputType })}
+            onToggleLiveMode={setLiveMode}
             onChangeSourceLang={(nextSrc) => {
               const li = findLangInfo(nextSrc, catalog);
               const nextTgt =
@@ -1002,7 +1006,31 @@ export default function App() {
             }}
           />
 
-          {session.inputType === "text" ? (
+          {liveMode ? (
+            <LiveCaptionsWorkspace
+              sourceLang={session.sourceLang || "en"}
+              targetLang={session.targetLang || "fa"}
+              tone={session.tone || "neutral"}
+              useGlossary={session.useGlossary !== false}
+              catalog={catalog}
+              onDetectedSourceLang={(code) => {
+                const li = findLangInfo(code, catalog);
+                patchSession({
+                  sourceLang: code,
+                  targetLang:
+                    session.targetLang === code ? (code === "fa" ? "en" : "fa") : session.targetLang,
+                  asrModel: li.asrInstalledModel || li.asrModel || "",
+                });
+              }}
+              onOpenSavedSession={(saved) => {
+                historyRef.current.clear();
+                setUndoVersion((v) => v + 1);
+                setSession(saved);
+                setLiveMode(false);
+              }}
+              onToast={(m, k) => toast(m, k)}
+            />
+          ) : session.inputType === "text" ? (
             <TextModeWorkspace
               session={session}
               catalog={catalog}

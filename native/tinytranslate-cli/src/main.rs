@@ -81,7 +81,7 @@ fn read_hex4<I: Iterator<Item = char>>(chars: &mut I) -> Result<u16, String> {
 fn print_usage() {
     println!(
         "Usage: tinytranslate-cli --models-dir <dir> --src <en|fa> --tgt <fa|en> \
-         [--text <str> | --text-file <path> | --batch-file <jsonl_strings_path>] \
+         [--text <str> | --text-file <path> | --batch-file <jsonl_strings_path> | --stream] \
          [--beam <1|2|4>] [--tone <neutral|informal|formal>] [--html] [--threads <n>]"
     );
 }
@@ -107,6 +107,7 @@ fn main() {
     let mut text_arg: Option<String> = None;
     let mut text_file: Option<PathBuf> = None;
     let mut batch_file: Option<PathBuf> = None;
+    let mut stream_mode = false;
     let mut beam: usize = tinytranslate::DEFAULT_BEAM;
     let mut tone = String::from("neutral");
     let mut is_html = false;
@@ -138,6 +139,10 @@ fn main() {
             "--batch-file" if i + 1 < args.len() => {
                 batch_file = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--stream" => {
+                stream_mode = true;
+                i += 1;
             }
             "--beam" if i + 1 < args.len() => {
                 beam = args[i + 1].parse().unwrap_or(tinytranslate::DEFAULT_BEAM).clamp(1, 8);
@@ -205,6 +210,63 @@ fn main() {
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
+
+    if stream_mode {
+        let _ = writeln!(
+            out,
+            "{{\"type\":\"ready\",\"src\":\"{}\",\"tgt\":\"{}\"}}",
+            json_escape(&src_lang),
+            json_escape(&tgt_lang)
+        );
+        let _ = out.flush();
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (line_beam, line_html, json_part) = if trimmed.starts_with("B1H:") {
+                (1usize, true, trimmed[4..].trim())
+            } else if trimmed.starts_with("B2H:") {
+                (2usize, true, trimmed[4..].trim())
+            } else if trimmed.starts_with("B4H:") {
+                (4usize, true, trimmed[4..].trim())
+            } else if trimmed.starts_with("B1:") {
+                (1usize, false, trimmed[3..].trim())
+            } else if trimmed.starts_with("B2:") {
+                (2usize, false, trimmed[3..].trim())
+            } else if trimmed.starts_with("B4:") {
+                (4usize, false, trimmed[3..].trim())
+            } else if trimmed.starts_with("H:") {
+                (beam, true, trimmed[2..].trim())
+            } else {
+                (beam, false, trimmed)
+            };
+            let text_in = match parse_json_string(json_part) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(out, "{{\"error\":\"{}\"}}", json_escape(&e));
+                    let _ = out.flush();
+                    continue;
+                }
+            };
+            let mut line_opt = opt;
+            line_opt.beam = line_beam;
+            line_opt.is_html = is_html || line_html;
+            let translated = if text_in.trim().is_empty() {
+                String::new()
+            } else {
+                tr.translate_with_options(&text_in, line_opt)
+            };
+            let _ = writeln!(out, "{{\"text\":\"{}\"}}", json_escape(&translated));
+            let _ = out.flush();
+        }
+        return;
+    }
 
     if let Some(bpath) = batch_file {
         let file = match fs::File::open(&bpath) {

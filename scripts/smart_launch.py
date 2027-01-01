@@ -124,12 +124,28 @@ def ensure_venv_and_deps(install_dev: bool = False) -> Path:
     return vpy
 
 
+def _binary_is_stale(bin_path: Path, cli_dir: Path) -> bool:
+    if not bin_path.is_file():
+        return True
+    src_main = cli_dir / "src" / "main.rs"
+    cargo_toml = cli_dir / "Cargo.toml"
+    bin_mtime = bin_path.stat().st_mtime
+    for src in (src_main, cargo_toml):
+        if src.is_file() and src.stat().st_mtime > bin_mtime:
+            return True
+    return False
+
+
 def ensure_native_binaries(force_rebuild: bool = False) -> None:
     _step("2/4 Checking native Rust binaries (TinyTranslate + TinyASR)")
-    tr_bin = NATIVE_DIR / "tinytranslate-cli" / "target" / "release" / f"tinytranslate-cli{EXE_SUFFIX}"
-    asr_bin = NATIVE_DIR / "tinyasr-cli" / "target" / "release" / f"tinyasr-cli{EXE_SUFFIX}"
+    tr_cli_dir = NATIVE_DIR / "tinytranslate-cli"
+    asr_cli_dir = NATIVE_DIR / "tinyasr-cli"
+    tr_bin = tr_cli_dir / "target" / "release" / f"tinytranslate-cli{EXE_SUFFIX}"
+    asr_bin = asr_cli_dir / "target" / "release" / f"tinyasr-cli{EXE_SUFFIX}"
 
-    if not force_rebuild and tr_bin.is_file() and asr_bin.is_file():
+    need_tr = force_rebuild or _binary_is_stale(tr_bin, tr_cli_dir)
+    need_asr = force_rebuild or _binary_is_stale(asr_bin, asr_cli_dir)
+    if not need_tr and not need_asr:
         _ok("Both native binaries (tinytranslate-cli and tinyasr-cli) are ready.")
         return
 
@@ -162,18 +178,16 @@ def ensure_native_binaries(force_rebuild: bool = False) -> None:
         _ok("Cloning TinyASR source from GitHub...")
         _run([git_exe, "clone", "--depth", "1", "https://github.com/dkaraush/tinyasr.git", str(asr_src)])
 
-    tr_cli_dir = NATIVE_DIR / "tinytranslate-cli"
-    asr_cli_dir = NATIVE_DIR / "tinyasr-cli"
     if not (tr_cli_dir / "Cargo.toml").is_file() or not (asr_cli_dir / "Cargo.toml").is_file():
         _warn("Rust crate files were not found in native/tinytranslate-cli or native/tinyasr-cli.")
         _warn("Run `git restore native/tinytranslate-cli native/tinyasr-cli` to restore them.")
         return
 
-    if force_rebuild or not tr_bin.is_file():
+    if need_tr:
         _ok("Building tinytranslate-cli (release)...")
         _run([cargo, "build", "--release"], cwd=tr_cli_dir)
 
-    if force_rebuild or not asr_bin.is_file():
+    if need_asr:
         _ok("Building tinyasr-cli (release)...")
         _run([cargo, "build", "--release"], cwd=asr_cli_dir)
 

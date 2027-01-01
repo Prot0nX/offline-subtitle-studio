@@ -251,3 +251,53 @@ export interface BatchQueueState {
   running: boolean;
   items: BatchQueueItem[];
 }
+
+export interface LiveAudioDevice {
+  id: string;
+  index: number;
+  name: string;
+  rawName: string;
+  kind: "loopback" | "mic";
+  sampleRate: number;
+  channels: number;
+  isDefault?: boolean;
+}
+
+export interface LiveOverlayConfig {
+  preset: "cinema" | "reels" | "minimal" | "contrast" | "custom";
+  fontSize: number;
+  textColor: string;
+  secondaryColor: string;
+  bgColor: string;
+  opacity: number;
+  maxLines: number;
+  bilingual: boolean;
+  width: number;
+  x?: number | null;
+  y?: number | null;
+  clickThrough: boolean;
+  autoHideSec: number;
+}
+
+export interface LiveCaptionsSnapshot {
+  running: boolean;
+  overlayOpen: boolean;
+  sourceLang: string;
+  targetLang: string;
+  deviceId: string;
+  mode: "fast" | "stable";
+  autoDetectLang: boolean;
+  translateEnabled: boolean;
+  useGlossary: boolean;
+  tone: ToneMode;
+  level: number;
+  statusText: string;
+  error: string;
+  detectedLang: string;
+  detectedPercent: number;
+  partialSource: string;
+  partialTranslated: string;
+  cues: Cue[];
+  totalCues: number;
+  overlayConfig: LiveOverlayConfig;
+}
