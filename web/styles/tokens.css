@@ -1,0 +1,98 @@
+/* Tak Pulse Studio — Design Tokens (Operate Mode: Graphite Dark default + Tak Pulse Light) */
+@font-face { font-family: "VazirmatnFD"; src: url("/assets/fonts/Vazirmatn-FD-Regular.ttf") format("truetype"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "VazirmatnFD"; src: url("/assets/fonts/Vazirmatn-FD-Medium.ttf") format("truetype"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "VazirmatnFD"; src: url("/assets/fonts/Vazirmatn-FD-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "VazirmatnFD"; src: url("/assets/fonts/Vazirmatn-FD-Bold.ttf") format("truetype"); font-weight: 700; font-display: swap; }
+@font-face { font-family: "VazirmatnFD"; src: url("/assets/fonts/Vazirmatn-FD-ExtraBold.ttf") format("truetype"); font-weight: 800; font-display: swap; }
+@font-face { font-family: "VazirmatnFD"; src: url("/assets/fonts/Vazirmatn-FD-Black.ttf") format("truetype"); font-weight: 900; font-display: swap; }
+
+:root {
+  color-scheme: dark;
+  /* Graphite Dark neutral ramp (harmonized with pokka-voice-studio) */
+  --bg-chrome: #0f0f11;
+  --bg-canvas: #141416;
+  --bg-surface: #1a1a1d;
+  --bg-raised: #232327;
+  --bg-hover: #2b2b30;
+  --bg-input: #121214;
+
+  --line: rgba(240, 244, 250, 0.09);
+  --line-strong: rgba(240, 244, 250, 0.17);
+
+  /* Ink roles (>= 4.5:1 contrast verified) */
+  --ink-1: #f0f2f5;
+  --ink-2: #b4bac4;
+  --ink-3: #8c939f;
+
+  /* Tak Pulse Brand Accents (restrained Operate usage, >= 4.5:1 vs #fff verified) */
+  --accent: #1372cf;
+  --accent-hover: #1677d4;
+  --accent-text: #6cb8ff;
+  --accent-soft: rgba(19, 114, 207, 0.2);
+  --accent-ink: #ffffff;
+  --gold: #fdbc00;
+  --gold-soft: rgba(253, 188, 0, 0.14);
+
+  /* Semantic states */
+  --ok: #3ec98c;
+  --ok-soft: rgba(62, 201, 140, 0.14);
+  --warn: #f5b324;
+  --warn-soft: rgba(245, 179, 36, 0.14);
+  --err: #f05a5e;
+  --err-soft: rgba(240, 90, 94, 0.14);
+
+  /* Typography */
+  --font-sans: "VazirmatnFD", "Segoe UI", Tahoma, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+  /* Radii & Spacing (4px grid) */
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-pill: 999px;
+
+  /* Depth (soft offset shadow, never zero-offset halo) */
+  --shadow-popover: 0 14px 34px -8px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-stage: 0 24px 60px -18px rgba(0, 0, 0, 0.65);
+
+  /* Motion (Emil Kowalski design-engineering curves) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --t-press: 140ms;
+  --t-ui: 200ms;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-chrome: #ffffff;
+  --bg-canvas: #f2f6fc;
+  --bg-surface: #ffffff;
+  --bg-raised: #e8f0fa;
+  --bg-hover: #dde8f7;
+  --bg-input: #f8fbff;
+
+  --line: rgba(8, 41, 85, 0.1);
+  --line-strong: rgba(8, 41, 85, 0.19);
+
+  --ink-1: #082955;
+  --ink-2: #3d526d;
+  --ink-3: #5b6e87;
+
+  --accent: #006fd6;
+  --accent-hover: #005eb8;
+  --accent-text: #005bb5;
+  --accent-soft: rgba(0, 111, 214, 0.12);
+  --accent-ink: #ffffff;
+  --gold: #d99b00;
+  --gold-soft: rgba(253, 188, 0, 0.18);
+
+  --ok: #058a58;
+  --ok-soft: rgba(5, 138, 88, 0.12);
+  --warn: #b4690e;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --err: #c82832;
+  --err-soft: rgba(200, 40, 50, 0.11);
+
+  --shadow-popover: 0 16px 36px -10px rgba(8, 41, 85, 0.18), 0 2px 6px rgba(8, 41, 85, 0.08);
+  --shadow-stage: 0 22px 54px -18px rgba(8, 41, 85, 0.22);
+}

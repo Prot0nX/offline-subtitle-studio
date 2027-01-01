@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ترجمه و زیرنویس آفلاین — Offline Subtitle Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231372cf'/%3E%3Ctext x='16' y='21' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='800' font-size='13'%3EOS%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles/tokens.css" />
+  <link rel="stylesheet" href="/styles/studio.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-logo">
+          <span class="brand-badge">OS</span>
+          <span>ترجمه و زیرنویس آفلاین</span>
+        </div>
+        <input id="sessionTitleInput" class="project-title-input" type="text" placeholder="عنوان ترجمه یا ویدیو..." aria-label="عنوان جلسه ترجمه" />
+        <span id="saveState" class="save-state">ذخیره شد</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="status-pill" id="asrStatusBtn" title="وضعیت مدل‌های آفلاین TinyASR">
+          <span class="dot" id="asrDot"></span>
+          <span id="asrStatusLabel">TinyASR</span>
+        </button>
+        <button type="button" class="status-pill" id="translateStatusBtn" title="وضعیت مدل‌های آفلاین TinyTranslate (en ⇄ fa)">
+          <span class="dot" id="translateDot"></span>
+          <span id="translateStatusLabel">TinyTranslate</span>
+        </button>
+        <button type="button" class="btn sm" id="newSessionBtn" aria-label="جلسه جدید">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          <span>جدید</span>
+        </button>
+        <button type="button" class="btn sm" id="archiveBtn" aria-label="آرشیو جلسات">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M3 7h18M5 7v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7M9 12h6"/></svg>
+          <span>آرشیو</span>
+        </button>
+        <button type="button" class="btn icon-only" id="undoBtn" aria-label="بازگشت (Ctrl+Z)" title="بازگشت (Ctrl+Z)" disabled>
+          <svg class="ico" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg>
+        </button>
+        <button type="button" class="btn icon-only" id="redoBtn" aria-label="تکرار (Ctrl+Shift+Z)" title="تکرار (Ctrl+Shift+Z)" disabled>
+          <svg class="ico" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h3"/></svg>
+        </button>
+        <button type="button" class="btn icon-only" id="settingsBtn" aria-label="تنظیمات و سلامت سیستم" title="تنظیمات، واژه‌نامه و کلیدهای Gemini">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        </button>
+        <button type="button" class="btn icon-only" id="themeToggleBtn" aria-label="تغییر تم روشن یا تیره" title="تغییر تم">
+          <svg class="ico" id="themeIcon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- FULL-WIDTH TRANSLATE & SUBTITLE WORKSPACE -->
+    <main class="translate-shell" id="translateShell" aria-label="فضای کار ترجمه و زیرنویس آفلاین"></main>
+  </div>
+
+  <!-- ARCHIVE DRAWER -->
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="archiveDrawer" aria-label="آرشیو جلسات ترجمه">
+    <div class="row-between">
+      <h2 class="section-title">آرشیو جلسات</h2>
+      <button type="button" class="btn icon-only ghost" id="closeDrawerBtn" aria-label="بستن آرشیو">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="archive-list" id="archiveList"></div>
+  </aside>
+
+  <!-- SETTINGS, GLOSSARY & SHORTCUTS DRAWER -->
+  <div class="drawer-backdrop" id="settingsBackdrop"></div>
+  <aside class="drawer drawer-wide" id="settingsDrawer" aria-label="تنظیمات و سلامت سیستم">
+    <div class="row-between">
+      <h2 class="section-title">تنظیمات و سلامت سیستم</h2>
+      <button type="button" class="btn icon-only ghost" id="closeSettingsBtn" aria-label="بستن تنظیمات">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="segmented" style="width:100%;" role="tablist" aria-label="بخش‌های تنظیمات">
+      <button type="button" class="seg-btn active" data-settings-tab="system" style="flex:1;justify-content:center;">سلامت و تنظیمات</button>
+      <button type="button" class="seg-btn" data-settings-tab="glossary" style="flex:1;justify-content:center;">واژه‌نامه</button>
+      <button type="button" class="seg-btn" data-settings-tab="shortcuts" style="flex:1;justify-content:center;">میانبرها</button>
+    </div>
+    <div class="settings-scroll" id="settingsBody"></div>
+  </aside>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

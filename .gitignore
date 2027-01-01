@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+native/tinyasr-src/
+native/tinyasr-cli/target/
+native/tinytranslate-src/
+native/tinytranslate-cli/target/
+*.egg-info/
