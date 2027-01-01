@@ -19,8 +19,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from console_rtl import configure_stdio_utf8, print_console, utf8_subprocess_env
+
 # ===== CONFIGURATION =====
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = SCRIPTS_DIR.parent
 VENV_DIR = ROOT_DIR / ".venv"
 NATIVE_DIR = ROOT_DIR / "native"
 IS_WINDOWS = os.name == "nt"
@@ -30,15 +36,16 @@ DEFAULT_PORT = int(os.environ.get("SUBTITLE_STUDIO_PORT", "7875"))
 
 # ===== HELPERS =====
 def _step(msg: str) -> None:
-    print(f"\n==> {msg}", flush=True)
+    print("", flush=True)
+    print_console(msg, prefix="==> ", flush=True)
 
 
 def _ok(msg: str) -> None:
-    print(f"  [OK] {msg}", flush=True)
+    print_console(msg, prefix="  [OK] ", flush=True)
 
 
 def _warn(msg: str) -> None:
-    print(f"  [WARN] {msg}", flush=True)
+    print_console(msg, prefix="  [WARN] ", flush=True)
 
 
 def _venv_python() -> Path:
@@ -51,7 +58,7 @@ def _pyproject_hash() -> str:
 
 
 def _run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=str(cwd or ROOT_DIR), check=check, text=True)
+    return subprocess.run(cmd, cwd=str(cwd or ROOT_DIR), check=check, text=True, env=utf8_subprocess_env())
 
 
 def _find_free_port(preferred: int, span: int = 20) -> int:
@@ -145,13 +152,20 @@ def ensure_native_binaries(force_rebuild: bool = False) -> None:
         _ok("دریافت سورس TinyASR از GitHub...")
         _run([git_exe, "clone", "--depth", "1", "https://github.com/dkaraush/tinyasr.git", str(asr_src)])
 
+    tr_cli_dir = NATIVE_DIR / "tinytranslate-cli"
+    asr_cli_dir = NATIVE_DIR / "tinyasr-cli"
+    if not (tr_cli_dir / "Cargo.toml").is_file() or not (asr_cli_dir / "Cargo.toml").is_file():
+        _warn("فایل‌های پروژه Rust در native/tinytranslate-cli یا native/tinyasr-cli یافت نشدند.")
+        _warn("برای بازیابی آن‌ها دستور git restore native/tinytranslate-cli native/tinyasr-cli را اجرا کنید.")
+        return
+
     if force_rebuild or not tr_bin.is_file():
         _ok("کامپایل tinytranslate-cli در حالت Release...")
-        _run([cargo, "build", "--release"], cwd=NATIVE_DIR / "tinytranslate-cli")
+        _run([cargo, "build", "--release"], cwd=tr_cli_dir)
 
     if force_rebuild or not asr_bin.is_file():
         _ok("کامپایل tinyasr-cli در حالت Release...")
-        _run([cargo, "build", "--release"], cwd=NATIVE_DIR / "tinyasr-cli")
+        _run([cargo, "build", "--release"], cwd=asr_cli_dir)
 
     _ok("باینری‌های بومی Rust با موفقیت ساخته شدند.")
 
@@ -163,33 +177,48 @@ def ensure_offline_models(vpy: Path, skip_models: bool = False) -> None:
         return
 
     check_code = """
-import json
+import sys
 from pathlib import Path
+
+root = Path.cwd()
+scripts_dir = root / "scripts"
+if str(scripts_dir) not in sys.path:
+    sys.path.insert(0, str(scripts_dir))
+
+from console_rtl import configure_stdio_utf8, print_console
 from server.tinytranslate_bridge import get_translate_status, download_translate_models
 from server.tinyasr_bridge import get_asr_status, download_models
 
-root = Path.cwd()
+configure_stdio_utf8()
 tr = get_translate_status(root)
 asr = get_asr_status(root)
 
 if tr["models_ready"]:
-    print("  [OK] مدل‌های TinyTranslate (en ⇄ fa) آماده هستند.", flush=True)
+    print_console("مدل‌های TinyTranslate (en ⇄ fa) آماده هستند.", prefix="  [OK] ", flush=True)
 else:
-    print("  [DL] دانلود خودکار مدل‌های آفلاین TinyTranslate (en و fa)...", flush=True)
+    print_console("دانلود خودکار مدل‌های آفلاین TinyTranslate (en و fa)...", prefix="  [DL] ", flush=True)
     download_translate_models(
         root,
         langs=["en", "fa"],
-        on_progress=lambda u: print(f"       TinyTranslate: {u.get('progress', 0)}% - {u.get('stage', '')}", flush=True),
+        on_progress=lambda u: print_console(
+            str(u.get("stage", "")),
+            prefix=f"       TinyTranslate: {u.get('progress', 0)}% - ",
+            flush=True,
+        ),
     )
 
 if asr["models_ready"] and asr.get("lid_ready"):
-    print("  [OK] مدل‌های TinyASR (fa، en-fa) و تشخیص زبان صوت (TinyLID) آماده هستند.", flush=True)
+    print_console("مدل‌های TinyASR (fa، en-fa) و تشخیص زبان صوت (TinyLID) آماده هستند.", prefix="  [OK] ", flush=True)
 else:
-    print("  [DL] دانلود خودکار مدل‌های آفلاین TinyASR و TinyLID (تشخیص زبان صوت)...", flush=True)
+    print_console("دانلود خودکار مدل‌های آفلاین TinyASR و TinyLID (تشخیص زبان صوت)...", prefix="  [DL] ", flush=True)
     download_models(
         root,
         models=["lid", "fa", "en-fa"],
-        on_progress=lambda u: print(f"       TinyASR: {u.get('progress', 0)}% - {u.get('stage', '')}", flush=True),
+        on_progress=lambda u: print_console(
+            str(u.get("stage", "")),
+            prefix=f"       TinyASR: {u.get('progress', 0)}% - ",
+            flush=True,
+        ),
     )
 """
     proc = _run([str(vpy), "-c", check_code], check=False)
@@ -208,13 +237,15 @@ def launch_server(vpy: Path, port: int, no_browser: bool) -> None:
         args.append("--no-browser")
     _ok(f"آدرس پنل وب: http://127.0.0.1:{chosen_port}")
     try:
-        subprocess.run(args, cwd=str(ROOT_DIR), check=False)
+        subprocess.run(args, cwd=str(ROOT_DIR), check=False, env=utf8_subprocess_env())
     except KeyboardInterrupt:
-        print("\nخروج از برنامه.", flush=True)
+        print("", flush=True)
+        print_console("خروج از برنامه.", flush=True)
 
 
 # ===== ENTRYPOINT =====
 def main() -> None:
+    configure_stdio_utf8()
     ensure_python_version()
     parser = argparse.ArgumentParser(description="Smart automated launcher for Offline Subtitle Studio")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Preferred HTTP port (default: {DEFAULT_PORT})")
