@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 # ===== DEPENDENCIES / IMPORTS =====
+import json
 import re
 import threading
 import uuid
@@ -10,7 +11,8 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 from urllib.parse import unquote
 
-from server.dubbing import create_dubbed_media
+from server.dubbing import create_dubbed_media, synthesize_single_cue_dub
+from server.ffmpeg_util import extract_waveform_peaks
 from server.glossary import (
     mask_batch_with_glossary,
     mask_text_with_glossary,
@@ -32,6 +34,7 @@ from server.subtitles import (
     SUPPORTED_SUBTITLE_EXTS,
     detect_language,
     export_subtitled_video,
+    format_ass_for_hardsub,
     format_plain_text,
     format_srt,
     format_vtt,
@@ -458,6 +461,20 @@ class TranslationService:
                 outputs["translatedVtt"] = f"{base_url}/translated.vtt"
                 outputs["bilingualSrt"] = f"{base_url}/bilingual.srt"
                 outputs["bilingualVtt"] = f"{base_url}/bilingual.vtt"
+
+            vcfg = sess.get("videoExportConfig") or {}
+            media = sess.get("media") or {}
+            play_res = (int(media.get("width") or 1920), int(media.get("height") or 1080))
+            ass_track = "bilingual" if vcfg.get("track") == "bilingual" else "translated"
+            ass_text = format_ass_for_hardsub(
+                cues,
+                track=ass_track,
+                target_lang=normalize_lang_code(sess.get("targetLang"), default="fa"),
+                style_cfg=vcfg,
+                play_res=play_res,
+            )
+            (out_dir / "styled.ass").write_text(ass_text, encoding="utf-8")
+            outputs["translatedAss"] = f"{base_url}/styled.ass"
 
         sess["outputs"] = outputs
         saved = self.store.save(session_id, sess)
@@ -888,12 +905,111 @@ class TranslationService:
             outputs["dubVideo"] = f"{base_url}/{res['videoFilename']}"
         outputs["dubMeta"] = {
             "cuesDubbed": res["cuesDubbed"],
+            "overflowCues": res.get("overflowCues") or [],
             "duration_s": res["duration_s"],
             "size_mb": res["size_mb"],
             "engine": res["engine"],
             "voice": res["voice"],
             "videoFilename": res.get("videoFilename") or "",
         }
+        placements = res.get("placements") or []
+        p_idx = 0
+        for cue in latest.get("cues") or []:
+            if str(cue.get("translatedText") or "").strip() and p_idx < len(placements):
+                cue["dubSpeed"] = placements[p_idx].get("speed", 1.0)
+                cue["dubOverflow"] = bool(placements[p_idx].get("overflow", False))
+                p_idx += 1
         latest["outputs"] = outputs
         saved = self.store.save(session_id, latest)
         return {"session": saved, "dub": res}
+
+    def get_session_waveform(self, session_id: str, buckets: int = 1600) -> dict[str, Any]:
+        """Return cached normalized audio waveform peaks for the session's raw media file."""
+        sess = self._require_session(session_id)
+        media = sess.get("media") or {}
+        stored = str(media.get("storedFile") or "").strip()
+        if not stored:
+            raise ValueError("هیچ فایل رسانه‌ای برای این جلسه ثبت نشده است.")
+        sdir = self.store.session_dir(session_id)
+        media_path = (sdir / stored).resolve()
+        media_path.relative_to(sdir)
+        if not media_path.is_file():
+            raise FileNotFoundError("فایل رسانه روی دیسک یافت نشد.")
+
+        buckets_clamped = max(120, min(4000, int(buckets or 1600)))
+        cache_key = f"{stored}:{media_path.stat().st_size}:{buckets_clamped}"
+        cache_file = sdir / "waveform.json"
+        if cache_file.is_file():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if cached.get("cacheKey") == cache_key and isinstance(cached.get("peaks"), list):
+                    return {
+                        "duration": cached.get("duration", 0.0),
+                        "buckets": cached.get("buckets", buckets_clamped),
+                        "peaks": cached["peaks"],
+                    }
+            except Exception:
+                pass
+
+        wf = extract_waveform_peaks(media_path, num_buckets=buckets_clamped)
+        cache_payload = {"cacheKey": cache_key, **wf}
+        cache_file.write_text(json.dumps(cache_payload), encoding="utf-8")
+        return wf
+
+    def dub_single_cue(
+        self,
+        session_id: str,
+        cue_index: int,
+        dub_cfg_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Synthesize and cache a single cue WAV preview with atempo speed & overflow metadata."""
+        if self.pokka is None:
+            raise RuntimeError("موتور صدای Pokka/Gemini در سرویس پیکربندی نشده است.")
+        sess = self._require_session(session_id)
+        cues = sess.get("cues") or []
+        if cue_index < 0 or cue_index >= len(cues):
+            raise IndexError("شماره خط زیرنویس معتبر نیست.")
+        cue = cues[cue_index]
+        text = str(cue.get("translatedText") or "").strip()
+        if not text:
+            raise ValueError("متن ترجمه این خط خالی است.")
+
+        dcfg = {**(sess.get("dubConfig") or {}), **(dub_cfg_override or {})}
+        tgt_lang = normalize_lang_code(sess.get("targetLang"), default="fa")
+        req_engine = str(dcfg.get("engine") or ("pokka" if tgt_lang in ("fa", "en") else "gemini")).lower()
+        if req_engine == "pokka" and tgt_lang not in ("fa", "en"):
+            raise ValueError(
+                f"موتور آفلاین Pokka فقط زبان‌های فارسی و انگلیسی را پشتیبانی می‌کند. برای زبان «{get_lang_info(tgt_lang)['faName']}» موتور Gemini را انتخاب کنید."
+            )
+        engine = "gemini" if req_engine == "gemini" else "pokka"
+        voice = str(dcfg.get("voice") or ("Sadaltager" if engine == "gemini" else tgt_lang))
+        profile_id = str(dcfg.get("profileId") or "builtin-dub")
+        max_speed = max(1.0, min(1.5, float(dcfg.get("maxSpeed", 1.35))))
+        slot_dur = max(0.35, float(cue.get("end", 0.0)) - float(cue.get("start", 0.0)))
+
+        sdir = self.store.session_dir(session_id)
+        out_path = sdir / "outputs" / "cue_dubs" / f"cue_{cue_index + 1:04d}.wav"
+        res = synthesize_single_cue_dub(
+            text=text,
+            slot_duration_s=slot_dur,
+            output_path=out_path,
+            synthesizer=self.pokka.synthesize_text,
+            engine=engine,
+            voice=voice,
+            profile_id=profile_id,
+            target_lang=tgt_lang,
+            max_speed=max_speed,
+        )
+        audio_url = f"/tfiles/{session_id}/outputs/cue_dubs/{res['filename']}"
+        cue["dubAudioUrl"] = audio_url
+        cue["dubDuration"] = res["duration"]
+        cue["dubSpeed"] = res["speed"]
+        cue["dubOverflow"] = res["overflow"]
+        saved = self.store.save(session_id, sess)
+        return {
+            "session": saved,
+            "audioUrl": audio_url,
+            "duration": res["duration"],
+            "speed": res["speed"],
+            "overflow": res["overflow"],
+        }

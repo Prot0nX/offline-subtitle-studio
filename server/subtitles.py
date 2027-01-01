@@ -319,6 +319,20 @@ def _escape_ass_text(text: str) -> str:
     return cleaned.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\N")
 
 
+def _hex_to_ass_color(hex_color: str | None, alpha_0_to_1: float = 1.0, fallback: str = "&H00FFFFFF") -> str:
+    """Convert CSS #RRGGBB + opacity (1.0=opaque, 0.0=transparent) to ASS &HAABBGGRR."""
+    raw = str(hex_color or "").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(c * 2 for c in raw)
+    if len(raw) != 6 or not re.fullmatch(r"[0-9A-Fa-f]{6}", raw):
+        return fallback
+    r, g, b = raw[0:2].upper(), raw[2:4].upper(), raw[4:6].upper()
+    # ASS alpha byte: 00 = opaque, FF = transparent
+    op = max(0.0, min(1.0, float(alpha_0_to_1)))
+    aa = f"{int(round((1.0 - op) * 255)):02X}"
+    return f"&H{aa}{b}{g}{r}"
+
+
 def format_ass_for_hardsub(
     cues: list[dict[str, Any]],
     track: str = "translated",
@@ -326,34 +340,57 @@ def format_ass_for_hardsub(
     style_cfg: dict[str, Any] | None = None,
     play_res: tuple[int, int] = (1920, 1080),
 ) -> str:
-    """Build a crisp ASS subtitle script using VazirmatnFD with Persian RTL shaping and resolution scaling."""
+    """Build a crisp ASS subtitle script using VazirmatnFD with Persian RTL shaping and Style Studio customization."""
     cfg = style_cfg or {}
     w = max(320, int(play_res[0] or 1920))
     h = max(320, int(play_res[1] or 1080))
     base_dim = min(w, h)
 
     size_key = str(cfg.get("fontSize") or "medium").lower()
-    size_ratio = {"small": 0.040, "medium": 0.052, "large": 0.066}.get(size_key, 0.052)
-    font_size = max(22, int(round(base_dim * size_ratio)))
+    if cfg.get("fontSizePx") is not None:
+        px_1080 = max(20.0, min(110.0, float(cfg["fontSizePx"])))
+        font_size = max(20, int(round(px_1080 * (base_dim / 1080.0))))
+    else:
+        size_ratio = {"small": 0.040, "medium": 0.052, "large": 0.066}.get(size_key, 0.052)
+        font_size = max(22, int(round(base_dim * size_ratio)))
     secondary_size = max(18, int(round(font_size * 0.78)))
+
+    weight_key = str(cfg.get("fontWeight") or "bold").lower()
+    bold_flag = 0 if weight_key == "regular" else -1
 
     pos_key = str(cfg.get("position") or "bottom").lower()
     alignment = {"bottom": 2, "middle": 5, "top": 8}.get(pos_key, 2)
-    margin_v = max(26, int(round(h * (0.06 if pos_key != "middle" else 0.0))))
+    margin_v_pct = float(cfg.get("marginV")) / 100.0 if cfg.get("marginV") is not None else 0.06
+    margin_v = max(16, int(round(h * (margin_v_pct if pos_key != "middle" else 0.0))))
     margin_h = max(28, int(round(w * 0.05)))
+
+    primary_color = _hex_to_ass_color(cfg.get("textColor"), 1.0, "&H00FFFFFF")
+    secondary_text_color = _hex_to_ass_color(cfg.get("secondaryColor"), 1.0, "&H00F2E6DC")
 
     style_key = str(cfg.get("style") or "box").lower()
     if style_key == "outline":
         border_style = 1
-        outline_px = max(2, round(font_size * 0.07))
-        shadow_px = max(1, round(font_size * 0.04))
+        outline_px = (
+            max(0, int(round(float(cfg["outlineWidth"]) * (base_dim / 1080.0))))
+            if cfg.get("outlineWidth") is not None
+            else max(2, round(font_size * 0.07))
+        )
+        shadow_px = (
+            max(0, int(round(float(cfg["shadowDepth"]) * (base_dim / 1080.0))))
+            if cfg.get("shadowDepth") is not None
+            else max(1, round(font_size * 0.04))
+        )
+        outline_color = _hex_to_ass_color(cfg.get("outlineColor"), 1.0, "&H0010141A")
         back_color = "&H96000000"
     else:
-        # Clean broadcast semi-opaque dark box behind legible white text
+        # Clean broadcast semi-opaque box behind legible text (ASS BorderStyle=3 uses OutlineColour as box color)
         border_style = 3
+        box_opacity = float(cfg.get("boxOpacity")) if cfg.get("boxOpacity") is not None else 0.78
+        box_ass = _hex_to_ass_color(cfg.get("boxColor"), box_opacity, "&H38120E0C")
         outline_px = max(8, round(font_size * 0.22))
         shadow_px = 0
-        back_color = "&H45000000"
+        outline_color = box_ass
+        back_color = box_ass
 
     encoding = 178 if is_rtl_lang(target_lang) else 1
     header = "\n".join(
@@ -367,8 +404,8 @@ def format_ass_for_hardsub(
             "",
             "[V4+ Styles]",
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-            f"Style: Main,Vazirmatn FD,{font_size},&H00FFFFFF,&H0000FFFF,&H0010141A,{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline_px},{shadow_px},{alignment},{margin_h},{margin_h},{margin_v},{encoding}",
-            f"Style: Secondary,Vazirmatn FD,{secondary_size},&H00DCE6F2,&H0000FFFF,&H0010141A,{back_color},0,0,0,0,100,100,0,0,{border_style},{max(2, outline_px - 2)},{shadow_px},{alignment},{margin_h},{margin_h},{margin_v},1",
+            f"Style: Main,Vazirmatn FD,{font_size},{primary_color},&H0000FFFF,{outline_color},{back_color},{bold_flag},0,0,0,100,100,0,0,{border_style},{outline_px},{shadow_px},{alignment},{margin_h},{margin_h},{margin_v},{encoding}",
+            f"Style: Secondary,Vazirmatn FD,{secondary_size},{secondary_text_color},&H0000FFFF,{outline_color},{back_color},0,0,0,0,100,100,0,0,{border_style},{max(2, outline_px - 2)},{shadow_px},{alignment},{margin_h},{margin_h},{margin_v},1",
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",

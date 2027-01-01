@@ -8,3 +8,10 @@ native/tinyasr-cli/target/
 native/tinytranslate-src/
 native/tinytranslate-cli/target/
 *.egg-info/
+.superdesign/
+frontend/node_modules/
+.env
+.env.*
+*.pem
+*.key
+*.p12

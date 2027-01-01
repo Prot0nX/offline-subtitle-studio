@@ -165,6 +165,7 @@ class TranslationStore:
                     {
                         "id": data.get("id", child.name),
                         "title": data.get("title", child.name),
+                        "pinned": bool(data.get("pinned", False)),
                         "inputType": data.get("inputType", "media"),
                         "sourceLang": data.get("sourceLang", "en"),
                         "targetLang": data.get("targetLang", "fa"),

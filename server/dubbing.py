@@ -179,9 +179,14 @@ def mix_dub_timeline(
         clip_dur = clip.size / float(DUB_SR)
 
         applied_speed = 1.0
+        overflow = False
         if clip_dur > slot_dur * 1.03 and max_spd > 1.01:
-            applied_speed = min(max_spd, clip_dur / slot_dur)
+            needed = clip_dur / slot_dur
+            overflow = needed > max_spd * 1.03
+            applied_speed = min(max_spd, needed)
             clip = _apply_atempo_mono(clip, applied_speed)
+        elif clip_dur > slot_dur * 1.05:
+            overflow = True
 
         desired_sample = max(0, int(round(start_s * DUB_SR)))
         start_sample = max(desired_sample, cursor_end + int(0.035 * DUB_SR) if cursor_end > 0 else desired_sample)
@@ -193,6 +198,7 @@ def mix_dub_timeline(
                 "start": round(start_sample / float(DUB_SR), 3),
                 "end": round(end_sample / float(DUB_SR), 3),
                 "speed": round(applied_speed, 2),
+                "overflow": overflow,
             }
         )
 
@@ -312,6 +318,8 @@ def create_dubbed_media(
         "mixedFile": str(mixed_wav),
         "mixedFilename": mixed_wav.name,
         "cuesDubbed": len(placements),
+        "overflowCues": [i for i, pm in enumerate(placements) if pm.get("overflow")],
+        "placements": placements,
         "duration_s": round(mixed_stereo.shape[0] / float(DUB_SR), 2),
         "engine": engine,
         "voice": voice,
@@ -360,3 +368,53 @@ def create_dubbed_media(
         result["size_mb"] = round(out_mp4.stat().st_size / (1024 * 1024), 2)
 
     return result
+
+
+def synthesize_single_cue_dub(
+    text: str,
+    slot_duration_s: float,
+    output_path: Path,
+    synthesizer: Callable[[str, str, dict[str, Any]], tuple[np.ndarray, int, dict[str, Any]]],
+    engine: str = "pokka",
+    voice: str = "fa",
+    profile_id: str = "builtin-dub",
+    target_lang: str = "fa",
+    max_speed: float = 1.35,
+) -> dict[str, Any]:
+    """Synthesize and time-fit a single cue WAV for instant preview & per-cue dubbing."""
+    clean = _HTML_STRIP_RE.sub("", str(text or "")).replace("\n", " ").strip()
+    if not clean:
+        raise ValueError("متن ترجمه برای تولید صدای این خط خالی است.")
+
+    tts_settings = {
+        "lang": target_lang,
+        "voice": voice,
+        "profileId": profile_id,
+        "normalizeNumbers": True,
+    }
+    wav, sr, _ = synthesizer(clean, engine, tts_settings)
+    clip = _rms_normalize(_to_48k_mono(wav, int(sr)))
+    clip_dur = clip.size / float(DUB_SR)
+    slot_dur = max(0.35, float(slot_duration_s or 1.5))
+    max_spd = max(1.0, min(1.5, float(max_speed)))
+
+    applied_speed = 1.0
+    overflow = False
+    if clip_dur > slot_dur * 1.03 and max_spd > 1.01:
+        needed = clip_dur / slot_dur
+        overflow = needed > max_spd * 1.03
+        applied_speed = min(max_spd, needed)
+        clip = _apply_atempo_mono(clip, applied_speed)
+    elif clip_dur > slot_dur * 1.05:
+        overflow = True
+
+    out_p = Path(output_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_p), np.clip(clip, -0.96, 0.96), DUB_SR)
+    return {
+        "file": str(out_p),
+        "filename": out_p.name,
+        "duration": round(clip.size / float(DUB_SR), 3),
+        "speed": round(applied_speed, 2),
+        "overflow": overflow,
+    }

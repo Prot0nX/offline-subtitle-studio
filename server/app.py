@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from server.batch_queue import BatchQueueManager
 from server.ffmpeg_util import find_ffmpeg_exe
 from server.jobs import JobManager
 from server.languages import default_target_for, normalize_lang_code
@@ -48,6 +49,7 @@ class StudioContext:
         self.root_dir = Path(root_dir).resolve()
         self.data_root = Path(data_root).resolve() if data_root else (self.root_dir / "data")
         self.web_dir = self.root_dir / "web"
+        self.web_dist_dir = self.web_dir / "dist"
         self.assets_dir = self.root_dir / "assets"
         self.fonts_dir = self.assets_dir / "fonts"
 
@@ -63,6 +65,7 @@ class StudioContext:
             settings=self.settings,
             pokka=self.pokka,
         )
+        self.batch = BatchQueueManager(self.translations, self.translator)
 
 
 # ===== HTTP HANDLER =====
@@ -194,13 +197,21 @@ def _make_handler(ctx: StudioContext):
             path = unquote(urlparse(self.path).path)
 
             if path in ("/", "/index.html"):
-                self._serve_file(ctx.web_dir / "index.html", ctx.web_dir)
+                if (ctx.web_dist_dir / "index.html").is_file():
+                    self._serve_file(ctx.web_dist_dir / "index.html", ctx.web_dist_dir)
+                else:
+                    self._serve_file(ctx.web_dir / "index.html", ctx.web_dir)
                 return
             if path.startswith("/styles/") or path.startswith("/js/"):
                 self._serve_file(ctx.web_dir / path.lstrip("/"), ctx.web_dir)
                 return
             if path.startswith("/assets/"):
-                self._serve_file(ctx.assets_dir / path[len("/assets/") :], ctx.assets_dir)
+                rel_asset = path[len("/assets/") :]
+                # Bundled Vazirmatn fonts & static project assets first; Vite build bundles in web/dist/assets/ next
+                if (ctx.assets_dir / rel_asset).is_file():
+                    self._serve_file(ctx.assets_dir / rel_asset, ctx.assets_dir)
+                else:
+                    self._serve_file(ctx.web_dist_dir / "assets" / rel_asset, ctx.web_dist_dir)
                 return
             if path.startswith("/tfiles/"):
                 rel = path[len("/tfiles/") :]
@@ -255,8 +266,25 @@ def _make_handler(ctx: StudioContext):
                 self._send_json(ctx.translator.get_language_catalog())
                 return
 
+            if path == "/api/batch":
+                self._send_json(ctx.batch.snapshot())
+                return
+
             if path == "/api/translations":
                 self._send_json({"sessions": ctx.translations.list_sessions()})
+                return
+
+            if path.startswith("/api/translations/") and path.endswith("/waveform"):
+                tid = path[len("/api/translations/") : -len("/waveform")].strip("/")
+                qs = parse_qs(urlparse(self.path).query)
+                buckets = int((qs.get("buckets") or ["1600"])[0])
+                try:
+                    wf = ctx.translator.get_session_waveform(tid, buckets=buckets)
+                    self._send_json(wf)
+                except LookupError as exc:
+                    self._send_json({"error": str(exc)}, status=404)
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                 return
 
             if path.startswith("/api/translations/"):
@@ -435,6 +463,28 @@ def _make_handler(ctx: StudioContext):
                     self._send_json(res)
                     return
 
+                if path == "/api/batch":
+                    p = self._read_json()
+                    res = ctx.batch.enqueue(
+                        list(p.get("items") or []),
+                        source_lang=str(p.get("sourceLang", "en")),
+                        target_lang=str(p.get("targetLang", "fa")),
+                        export_video=bool(p.get("exportVideo", False)),
+                        run_dub=bool(p.get("runDub", False)),
+                        video_export_config=p.get("videoExportConfig") if isinstance(p.get("videoExportConfig"), dict) else None,
+                        dub_config=p.get("dubConfig") if isinstance(p.get("dubConfig"), dict) else None,
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/batch/cancel":
+                    self._send_json(ctx.batch.cancel())
+                    return
+
+                if path == "/api/batch/clear":
+                    self._send_json(ctx.batch.clear_finished())
+                    return
+
                 if path == "/api/translations":
                     p = self._read_json()
                     created = ctx.translations.create(
@@ -591,6 +641,18 @@ def _make_handler(ctx: StudioContext):
 
                         jid = ctx.jobs.submit("dub_media", _run_dub)
                         self._send_json({"jobId": jid})
+                        return
+
+                    if action == "dub-cue":
+                        try:
+                            cue_idx = int(p.get("cueIndex", -1))
+                            d_override = p.get("dubConfig") if isinstance(p.get("dubConfig"), dict) else None
+                            res = ctx.translator.dub_single_cue(tid, cue_idx, dub_cfg_override=d_override)
+                            self._send_json(res)
+                        except LookupError as exc:
+                            self._send_json({"error": str(exc)}, status=404)
+                        except (IndexError, ValueError, FileNotFoundError) as exc:
+                            self._send_json({"error": str(exc)}, status=400)
                         return
 
                     if action == "export-video":

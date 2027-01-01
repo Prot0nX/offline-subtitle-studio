@@ -136,3 +136,91 @@ def probe_media_info(media_path: Path, video_exts: set[str] | frozenset[str] = f
         "height": height,
         "hasAudio": has_audio or not has_video,
     }
+
+
+def extract_waveform_peaks(media_path: Path, num_buckets: int = 1600) -> dict[str, Any]:
+    """Stream-decode audio via FFmpeg at 4kHz mono and compute normalized peak amplitudes."""
+    import numpy as np
+
+    p = Path(media_path).resolve()
+    if not p.is_file():
+        raise FileNotFoundError("فایل رسانه برای استخراج شکل‌موج یافت نشد.")
+
+    buckets = max(120, min(4000, int(num_buckets or 1600)))
+    meta = probe_media_info(p)
+    duration = float(meta.get("duration") or 0.0)
+    ffmpeg = require_ffmpeg_exe()
+
+    sr = 4000
+    proc = subprocess.Popen(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(p),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(sr),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    chunks: list[np.ndarray] = []
+    # Stream in 256KB blocks and downsample on-the-fly if audio is very long
+    est_samples = max(sr, int(duration * sr)) if duration > 0 else sr * 60
+    block_step = max(1, est_samples // (buckets * 8))
+    buf = b""
+    try:
+        while True:
+            raw = proc.stdout.read(262144)
+            if not raw:
+                break
+            data = buf + raw
+            rem = len(data) % 2
+            if rem:
+                buf = data[-rem:]
+                data = data[:-rem]
+            else:
+                buf = b""
+            if not data:
+                continue
+            arr = np.abs(np.frombuffer(data, dtype="<i2").astype(np.float32)) / 32768.0
+            if block_step > 1 and arr.size >= block_step:
+                trim = (arr.size // block_step) * block_step
+                chunks.append(arr[:trim].reshape(-1, block_step).max(axis=1))
+            else:
+                chunks.append(arr)
+    finally:
+        proc.stdout.close()
+        proc.wait(timeout=30)
+
+    if not chunks:
+        return {"duration": round(duration, 3), "buckets": buckets, "peaks": [0.0] * buckets}
+
+    flat = np.concatenate(chunks)
+    if duration <= 0.0:
+        duration = (flat.size * block_step) / float(sr)
+
+    edges = np.linspace(0, flat.size, buckets + 1, dtype=np.int64)
+    peaks: list[float] = []
+    for i in range(buckets):
+        a, b = int(edges[i]), int(edges[i + 1])
+        if b <= a:
+            b = min(flat.size, a + 1)
+        val = float(flat[a:b].max()) if a < flat.size else 0.0
+        peaks.append(round(min(1.0, max(0.0, val)), 3))
+
+    max_p = max(peaks) if peaks else 0.0
+    if max_p > 0.02:
+        scale = 1.0 / max_p
+        peaks = [round(min(1.0, v * scale), 3) for v in peaks]
+
+    return {"duration": round(duration, 3), "buckets": buckets, "peaks": peaks}
