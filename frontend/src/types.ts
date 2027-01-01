@@ -263,6 +263,19 @@ export interface LiveAudioDevice {
   isDefault?: boolean;
 }
 
+export interface LiveStageSlot {
+  source: string;
+  translated: string;
+  partial?: boolean;
+  holdSec?: number;
+  seq: number;
+}
+
+export interface LiveStageState {
+  prev: LiveStageSlot | null;
+  active: LiveStageSlot | null;
+}
+
 export interface LiveOverlayConfig {
   preset: "cinema" | "reels" | "minimal" | "contrast" | "custom";
   fontSize: number;
@@ -273,6 +286,8 @@ export interface LiveOverlayConfig {
   maxLines: number;
   bilingual: boolean;
   displayMode: "bilingual" | "translated" | "source";
+  revealMode: "word" | "line";
+  holdSec: number;
   width: number;
   x?: number | null;
   y?: number | null;
@@ -298,6 +313,7 @@ export interface LiveCaptionsSnapshot {
   detectedPercent: number;
   partialSource: string;
   partialTranslated: string;
+  stage?: LiveStageState;
   cues: Cue[];
   totalCues: number;
   overlayConfig: LiveOverlayConfig;

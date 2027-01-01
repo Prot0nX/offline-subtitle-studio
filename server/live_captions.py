@@ -13,6 +13,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from scipy.signal import resample_poly
 
 from server.glossary import mask_text_with_glossary, unmask_text_with_glossary
 from server.languages import best_asr_model_for_lang, default_target_for, get_lang_info, normalize_lang_code
-from server.live_overlay import DEFAULT_OVERLAY_CONFIG
+from server.live_overlay import DEFAULT_OVERLAY_CONFIG, compute_reading_hold_sec
 from server.settings_store import SettingsStore
 from server.subtitles import format_srt
 from server.tinyasr_bridge import (
@@ -46,6 +47,80 @@ from server.tinytranslate_bridge import (
 )
 from server.translation_service import TranslationService
 from server.translations_store import TranslationStore
+
+
+_ABBREV_SET = {"dr.", "mr.", "mrs.", "ms.", "prof.", "st.", "vs.", "etc.", "e.g.", "i.e.", "u.s.", "u.k.", "no."}
+_CONJUNCTION_SET = {
+    "and", "but", "so", "because", "which", "that", "then", "while", "or", "when", "if", "although", "however",
+    "و", "اما", "ولی", "که", "چون", "اگر", "بعد", "بنابراین",
+}
+_PUNCT_STRIP_RE = re.compile(r"^[\W_]+|[\W_]+$", re.UNICODE)
+
+
+def _norm_token(word: str) -> str:
+    return _PUNCT_STRIP_RE.sub("", word).lower()
+
+
+def strip_consumed_prefix(text: str, rolled_tokens: list[str]) -> str:
+    """Remove leading words already rolled up from the current un-committed ASR turn."""
+    words = str(text or "").split()
+    if not words or not rolled_tokens:
+        return " ".join(words)
+    n_roll = len(rolled_tokens)
+    # Direct prefix match (tolerating punctuation/case shifts on ASR re-decode)
+    if len(words) >= n_roll:
+        matches = sum(1 for i in range(n_roll) if _norm_token(words[i]) == rolled_tokens[i])
+        if matches >= max(1, n_roll - max(1, n_roll // 5)):
+            return " ".join(words[n_roll:])
+    # Fallback anchor search using the last 3 rolled tokens in case ASR inserted/dropped 1 word earlier
+    anchor = rolled_tokens[-min(3, n_roll) :]
+    a_len = len(anchor)
+    search_end = min(len(words), n_roll + 4)
+    for pos in range(max(0, n_roll - 4), max(0, search_end - a_len + 1)):
+        if all(_norm_token(words[pos + k]) == anchor[k] for k in range(a_len)):
+            return " ".join(words[pos + a_len :])
+    return " ".join(words)
+
+
+def extract_ready_clause(
+    open_text: str,
+    *,
+    min_words_punct: int = 4,
+    min_words_comma: int = 7,
+    force_words: int = 12,
+) -> tuple[str, str] | None:
+    """Split a completed sentence or natural 7-12 word clause off the stable ASR `open` region."""
+    words = str(open_text or "").split()
+    n = len(words)
+    if n < min_words_punct:
+        return None
+
+    # 1. Strong sentence-ending punctuation (. ? ! ؟)
+    for i in range(min_words_punct - 1, n):
+        w = words[i]
+        lw = w.lower()
+        if lw in _ABBREV_SET:
+            continue
+        if len(w) == 2 and w[1] == "." and w[0].isalpha():
+            continue
+        if w.endswith((".", "?", "!", "؟")) and (i < n - 1 or i + 1 >= 6):
+            return " ".join(words[: i + 1]), " ".join(words[i + 1 :])
+
+    # 2. Natural clause punctuation (, ، ; ؛ : —) with >= 2 trailing words for context
+    if n >= min_words_comma + 2:
+        for i in range(n - 3, min_words_comma - 2, -1):
+            if words[i].endswith((",", "،", ";", "؛", ":", "—")):
+                return " ".join(words[: i + 1]), " ".join(words[i + 1 :])
+
+    # 3. Continuous unpunctuated fast speech: split cleanly around 8-12 words
+    if n >= force_words + 2:
+        for i in range(min(force_words, n - 2), min_words_comma - 1, -1):
+            if _norm_token(words[i]) in _CONJUNCTION_SET:
+                return " ".join(words[:i]), " ".join(words[i:])
+        cut = min(force_words - 1, n - 2)
+        return " ".join(words[:cut]), " ".join(words[cut:])
+
+    return None
 
 
 def list_audio_devices() -> dict[str, Any]:
@@ -289,6 +364,10 @@ class LiveCaptionsManager:
         self._cues: list[dict[str, Any]] = []
         self._last_partial_tr_ts = 0.0
         self._last_partial_tr_src = ""
+        self._rolled_tokens: list[str] = []
+        self._stage_seq = 0
+        self._stage_prev: dict[str, Any] | None = None
+        self._stage_active: dict[str, Any] | None = None
 
         # Workers
         self._asr_proc: subprocess.Popen[bytes] | None = None
@@ -315,6 +394,8 @@ class LiveCaptionsManager:
         if merged.get("displayMode") not in ("translated", "bilingual", "source"):
             merged["displayMode"] = "bilingual" if merged.get("bilingual", True) else "translated"
         merged["bilingual"] = merged["displayMode"] == "bilingual"
+        merged["revealMode"] = "line" if str(merged.get("revealMode") or "").lower() == "line" else "word"
+        merged["holdSec"] = round(max(2.0, min(8.0, float(merged.get("holdSec") or 4.5))), 1)
         return merged
 
     def _save_overlay_config(self) -> None:
@@ -324,6 +405,12 @@ class LiveCaptionsManager:
             self.settings.save(cur)
         except Exception:
             pass
+
+    def _stage_payload_locked(self) -> dict[str, Any]:
+        return {
+            "prev": dict(self._stage_prev) if self._stage_prev else None,
+            "active": dict(self._stage_active) if self._stage_active else None,
+        }
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -345,6 +432,7 @@ class LiveCaptionsManager:
                 "detectedPercent": self._detected_percent,
                 "partialSource": self._partial_src,
                 "partialTranslated": self._partial_tgt,
+                "stage": self._stage_payload_locked(),
                 "cues": list(self._cues[-200:]),
                 "totalCues": len(self._cues),
                 "overlayConfig": dict(self._overlay_config),
@@ -377,6 +465,7 @@ class LiveCaptionsManager:
             "detectedPercent": self._detected_percent,
             "partialSource": self._partial_src,
             "partialTranslated": self._partial_tgt,
+            "stage": self._stage_payload_locked(),
             "cues": list(self._cues[-200:]),
             "totalCues": len(self._cues),
             "overlayConfig": dict(self._overlay_config),
@@ -461,19 +550,9 @@ class LiveCaptionsManager:
         threading.Thread(target=_watch_overlay, daemon=True).start()
         self._send_overlay({"cmd": "config", "config": cfg_copy})
         with self._lock:
-            cur_src = self._partial_src or (self._cues[-1]["sourceText"] if self._cues else "")
-            cur_tgt = self._partial_tgt or (self._cues[-1]["translatedText"] if self._cues else "")
-        if cur_src or cur_tgt:
-            self._send_overlay(
-                {
-                    "cmd": "caption",
-                    "source": cur_src,
-                    "translated": cur_tgt,
-                    "primary": cur_tgt or cur_src,
-                    "secondary": cur_src if (cur_tgt and cur_src != cur_tgt) else "",
-                    "partial": bool(self._partial_src),
-                }
-            )
+            stage_now = self._stage_payload_locked()
+        if stage_now.get("prev") or stage_now.get("active"):
+            self._send_overlay({"cmd": "stage", **stage_now})
         self._broadcast({"type": "overlay_state", "overlayOpen": True})
         return self.snapshot()
 
@@ -510,6 +589,13 @@ class LiveCaptionsManager:
         elif "bilingual" in clean:
             clean["bilingual"] = bool(clean["bilingual"])
             clean["displayMode"] = "bilingual" if clean["bilingual"] else "translated"
+        if "revealMode" in clean:
+            clean["revealMode"] = "line" if str(clean["revealMode"] or "").strip().lower() == "line" else "word"
+        if "holdSec" in clean:
+            try:
+                clean["holdSec"] = round(max(2.0, min(8.0, float(clean["holdSec"]))), 1)
+            except (TypeError, ValueError):
+                clean["holdSec"] = 4.5
         with self._lock:
             self._overlay_config.update(clean)
             cfg_copy = dict(self._overlay_config)
@@ -612,6 +698,7 @@ class LiveCaptionsManager:
             self._partial_tgt = ""
             self._last_partial_tr_ts = 0.0
             self._last_partial_tr_src = ""
+            self._rolled_tokens = []
             self._asr_proc = asr_proc
             self._tr_worker = tr_worker
             self._tr_queue = queue.Queue(maxsize=32)
@@ -681,6 +768,9 @@ class LiveCaptionsManager:
             self._cues = []
             self._partial_src = ""
             self._partial_tgt = ""
+            self._rolled_tokens = []
+            self._stage_prev = None
+            self._stage_active = None
         self._send_overlay({"cmd": "clear"})
         self._broadcast({"type": "cleared"})
         return self.snapshot()
@@ -905,11 +995,11 @@ class LiveCaptionsManager:
                 etype = ev.get("type")
                 if etype == "partial":
                     txt = str(ev.get("text") or "").strip()
-                    with self._lock:
-                        self._partial_src = txt
+                    open_txt = str(ev.get("open") or "").strip()
+                    tail_txt = str(ev.get("tail") or "").strip()
                     # Drop stale pending partials so translation never falls behind
                     try:
-                        self._tr_queue.put_nowait(("partial", {"text": txt}))
+                        self._tr_queue.put_nowait(("partial", {"text": txt, "open": open_txt, "tail": tail_txt}))
                     except queue.Full:
                         pass
                 elif etype == "commit":
@@ -920,6 +1010,83 @@ class LiveCaptionsManager:
                     self._tr_queue.put(("commit", {"text": txt, "start": ev.get("start"), "end": ev.get("end")}))
         except Exception:
             pass
+
+    def _emit_finalized_clause(
+        self,
+        src_txt: str,
+        *,
+        tr_enabled: bool,
+        tr_worker: _PersistentTranslator | None,
+        glossary: list[dict[str, Any]],
+        start_s: float | None = None,
+        end_s: float | None = None,
+        promote_to_prev: bool = False,
+    ) -> None:
+        clean_src = " ".join(str(src_txt or "").split()).strip()
+        if not clean_src:
+            return
+        tgt_txt = (
+            tr_worker.translate(clean_src, beam=2, glossary=glossary)
+            if (tr_enabled and tr_worker is not None)
+            else clean_src
+        )
+        elapsed = max(0.0, time.monotonic() - self._started_mono)
+        st_s = float(start_s if start_s is not None else max(0.0, elapsed - 2.4))
+        en_s = float(end_s if end_s is not None else max(st_s + 0.4, elapsed))
+
+        with self._lock:
+            base_hold = float(self._overlay_config.get("holdSec", 4.5))
+            hold_s = compute_reading_hold_sec(tgt_txt or clean_src, base_hold)
+            idx = len(self._cues) + 1
+            cue = {
+                "id": f"cue_{idx:04d}",
+                "index": idx,
+                "start": round(st_s, 3),
+                "end": round(max(st_s + 0.25, en_s), 3),
+                "sourceText": clean_src,
+                "translatedText": tgt_txt,
+            }
+            self._cues.append(cue)
+
+            self._stage_seq += 1
+            finalized_slot = {
+                "source": clean_src,
+                "translated": tgt_txt,
+                "partial": False,
+                "holdSec": hold_s,
+                "seq": self._stage_seq,
+            }
+
+            if promote_to_prev:
+                # Mid-monologue auto-rollup: this clause goes straight to top reading slot!
+                self._stage_prev = finalized_slot
+                self._stage_active = None
+            else:
+                # If a different finalized sentence was sitting in active, roll it up to prev first
+                if (
+                    self._stage_active
+                    and not self._stage_active.get("partial")
+                    and (
+                        self._stage_active.get("source") != clean_src
+                        or self._stage_active.get("translated") != tgt_txt
+                    )
+                ):
+                    prev_text = self._stage_active.get("translated") or self._stage_active.get("source") or ""
+                    self._stage_prev = {
+                        **self._stage_active,
+                        "partial": False,
+                        "holdSec": compute_reading_hold_sec(prev_text, base_hold),
+                    }
+                self._stage_active = finalized_slot
+
+            self._partial_src = ""
+            self._partial_tgt = ""
+            self._last_partial_tr_src = ""
+            self._last_partial_tr_ts = 0.0
+            stage_payload = self._stage_payload_locked()
+
+        self._broadcast({"type": "commit", "cue": cue, "totalCues": idx, "stage": stage_payload})
+        self._send_overlay({"cmd": "stage", **stage_payload})
 
     def _translation_loop(self) -> None:
         while not self._stop_ev.is_set():
@@ -949,19 +1116,55 @@ class LiveCaptionsManager:
                 tr_enabled = self._translate_enabled
                 use_glossary = self._use_glossary
                 tr_worker = self._tr_worker
+                display_mode = str(self._overlay_config.get("displayMode") or "bilingual")
+                reveal_mode = str(self._overlay_config.get("revealMode") or "word")
+                base_hold = float(self._overlay_config.get("holdSec", 4.5))
 
             glossary = (self.settings.load().get("glossary") or []) if use_glossary else []
-            src_txt = str(data.get("text") or "").strip()
 
             if kind == "partial":
+                raw_full = str(data.get("text") or "").strip()
+                raw_open = str(data.get("open") or "").strip()
+
+                # 1. Strip any clauses we already auto-rolled up during this long continuous turn
+                rem_open = strip_consumed_prefix(raw_open, self._rolled_tokens)
+                # 2. Check if a complete sentence or natural 7-12 word clause is ready to roll up!
+                while True:
+                    split = extract_ready_clause(rem_open)
+                    if not split:
+                        break
+                    clause_src, rem_open = split
+                    self._rolled_tokens.extend(_norm_token(w) for w in clause_src.split() if _norm_token(w))
+                    rem_after = strip_consumed_prefix(raw_full, self._rolled_tokens)
+                    self._emit_finalized_clause(
+                        clause_src,
+                        tr_enabled=tr_enabled,
+                        tr_worker=tr_worker,
+                        glossary=glossary,
+                        promote_to_prev=bool(rem_after.strip()),
+                    )
+
+                src_txt = strip_consumed_prefix(raw_full, self._rolled_tokens)
                 tgt_txt = ""
                 now = time.monotonic()
+
                 if not src_txt:
                     with self._lock:
+                        self._partial_src = ""
                         self._partial_tgt = ""
-                elif mode == "fast" and tr_enabled and tr_worker is not None:
-                    # Throttle partial translation to ~400ms to keep CPU cool and overlay silky
-                    if src_txt != self._last_partial_tr_src and (now - self._last_partial_tr_ts >= 0.40):
+                    continue
+
+                with self._lock:
+                    self._partial_src = src_txt
+
+                # In `line` mode, skip partial translation redraws; only finalized clauses & commits show
+                if reveal_mode == "line":
+                    self._broadcast({"type": "partial", "sourceText": src_txt, "translatedText": ""})
+                    continue
+
+                if mode == "fast" and tr_enabled and tr_worker is not None:
+                    # Throttle partial translation to ~360ms to keep CPU cool and overlay silky
+                    if src_txt != self._last_partial_tr_src and (now - self._last_partial_tr_ts >= 0.36):
                         tgt_txt = tr_worker.translate(src_txt, beam=1, glossary=glossary)
                         self._last_partial_tr_ts = time.monotonic()
                         self._last_partial_tr_src = src_txt
@@ -970,72 +1173,78 @@ class LiveCaptionsManager:
                     else:
                         with self._lock:
                             tgt_txt = self._partial_tgt
-                else:
-                    # Stable mode: show live source immediately; keep last committed Persian cleanly
+                elif not tr_enabled:
+                    tgt_txt = src_txt
                     with self._lock:
-                        tgt_txt = self._cues[-1]["translatedText"] if self._cues else ""
+                        self._partial_tgt = tgt_txt
+                else:
+                    # Stable mode: keep translated empty until clause/commit finishes
+                    tgt_txt = ""
+
+                # Update live 2-line roll-up stage: roll previous finalized active sentence UP to prev
+                # ONLY when the new partial actually has text ready for the chosen displayMode
+                has_displayable_partial = bool(
+                    src_txt if (display_mode == "source" or not tr_enabled) else (tgt_txt or display_mode == "bilingual")
+                )
+                stage_payload: dict[str, Any] | None = None
+                if has_displayable_partial:
+                    with self._lock:
+                        if self._stage_active and not self._stage_active.get("partial"):
+                            prev_txt = self._stage_active.get("translated") or self._stage_active.get("source") or ""
+                            self._stage_prev = {
+                                **self._stage_active,
+                                "partial": False,
+                                "holdSec": compute_reading_hold_sec(prev_txt, base_hold),
+                            }
+                            self._stage_seq += 1
+                            active_seq = self._stage_seq
+                        elif self._stage_active and self._stage_active.get("partial"):
+                            active_seq = int(self._stage_active.get("seq") or self._stage_seq)
+                        else:
+                            self._stage_seq += 1
+                            active_seq = self._stage_seq
+
+                        tr_for_stage = tgt_txt if tr_enabled else src_txt
+                        self._stage_active = {
+                            "source": src_txt,
+                            "translated": tr_for_stage,
+                            "partial": True,
+                            "holdSec": compute_reading_hold_sec(tr_for_stage or src_txt, base_hold),
+                            "seq": active_seq,
+                        }
+                        stage_payload = self._stage_payload_locked()
 
                 self._broadcast(
                     {
                         "type": "partial",
                         "sourceText": src_txt,
                         "translatedText": tgt_txt,
+                        **({"stage": stage_payload} if stage_payload is not None else {}),
                     }
                 )
-                tr_out = tgt_txt if tr_enabled else src_txt
-                primary = tr_out if tr_out else src_txt
-                secondary = src_txt if (tr_enabled and tr_out and src_txt != tr_out) else ""
-                if src_txt or tr_out:
-                    self._send_overlay(
-                        {
-                            "cmd": "caption",
-                            "source": src_txt,
-                            "translated": tr_out,
-                            "primary": primary,
-                            "secondary": secondary,
-                            "partial": True,
-                        }
-                    )
+                if stage_payload is not None:
+                    self._send_overlay({"cmd": "stage", **stage_payload})
 
             elif kind == "commit":
-                tgt_txt = (
-                    tr_worker.translate(src_txt, beam=2, glossary=glossary)
-                    if (tr_enabled and tr_worker is not None)
-                    else src_txt
-                )
-                elapsed = max(0.0, time.monotonic() - self._started_mono)
-                st_s = float(data.get("start") if data.get("start") is not None else max(0.0, elapsed - 2.0))
-                en_s = float(data.get("end") if data.get("end") is not None else max(st_s + 0.5, elapsed))
-
-                with self._lock:
-                    idx = len(self._cues) + 1
-                    cue = {
-                        "id": f"cue_{idx:04d}",
-                        "index": idx,
-                        "start": round(st_s, 3),
-                        "end": round(max(st_s + 0.25, en_s), 3),
-                        "sourceText": src_txt,
-                        "translatedText": tgt_txt,
-                    }
-                    self._cues.append(cue)
-                    self._partial_src = ""
-                    self._partial_tgt = ""
-                    self._last_partial_tr_src = ""
-
-                self._broadcast({"type": "commit", "cue": cue, "totalCues": idx})
-                primary = tgt_txt if (tr_enabled and tgt_txt) else src_txt
-                secondary = src_txt if (tr_enabled and tgt_txt and src_txt != tgt_txt) else ""
-                if src_txt or tgt_txt:
-                    self._send_overlay(
-                        {
-                            "cmd": "caption",
-                            "source": src_txt,
-                            "translated": tgt_txt,
-                            "primary": primary,
-                            "secondary": secondary,
-                            "partial": False,
-                        }
+                raw_commit = str(data.get("text") or "").strip()
+                remainder = strip_consumed_prefix(raw_commit, self._rolled_tokens)
+                self._rolled_tokens = []
+                if remainder:
+                    self._emit_finalized_clause(
+                        remainder,
+                        tr_enabled=tr_enabled,
+                        tr_worker=tr_worker,
+                        glossary=glossary,
+                        start_s=data.get("start"),
+                        end_s=data.get("end"),
+                        promote_to_prev=False,
                     )
+                else:
+                    # Entire turn was already cleanly emitted via clause auto-rollup
+                    with self._lock:
+                        self._partial_src = ""
+                        self._partial_tgt = ""
+                        self._last_partial_tr_src = ""
 
     def _fail_runtime(self, message: str) -> None:
         with self._lock:

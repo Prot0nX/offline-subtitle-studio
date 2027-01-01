@@ -10,9 +10,56 @@ import urllib.request
 from pathlib import Path
 
 from server.app import create_server
-from server.live_captions import _PersistentTranslator, list_audio_devices
+from server.live_captions import (
+    _PersistentTranslator,
+    _norm_token,
+    extract_ready_clause,
+    list_audio_devices,
+    strip_consumed_prefix,
+)
+from server.live_overlay import _blend_hex, _step_word_reveal, compute_reading_hold_sec
 from server.tinyasr_bridge import MODEL_SPECS as ASR_MODEL_SPECS, binary_path as asr_bin, models_dir as asr_mdir
 from server.tinytranslate_bridge import get_translate_status
+
+
+def test_clause_auto_rollup_and_reading_hold() -> None:
+    # 1. Sentence-ending punctuation splits cleanly
+    s = extract_ready_clause("Today we build a fast caption engine. Now let us test it")
+    assert s is not None
+    assert s[0] == "Today we build a fast caption engine."
+    assert s[1] == "Now let us test it"
+
+    # 2. Abbreviation must NOT split prematurely
+    assert extract_ready_clause("Dr. Smith spoke") is None
+
+    # 3. Clause punctuation splits long continuous speech
+    c = extract_ready_clause("When a YouTube video plays continuously on Chrome, our live engine rolls up clauses cleanly")
+    assert c is not None
+    assert c[0].endswith(",")
+    assert "live engine" in c[1]
+
+    # 4. Unpunctuated fast speech splits near a natural conjunction
+    u = extract_ready_clause(
+        "we are building an offline real time caption engine and it runs completely locally on your laptop"
+    )
+    assert u is not None
+    assert u[1].startswith("and ")
+
+    # 5. Consumed prefix stripping ignores punctuation/case drift on ASR re-decode
+    rolled = [_norm_token(w) for w in s[0].split() if _norm_token(w)]
+    rem = strip_consumed_prefix("today we build a fast caption engine, now let us test it cleanly.", rolled)
+    assert rem == "now let us test it cleanly."
+
+    # 6. Reading hold scales with sentence length and base slider
+    short_h = compute_reading_hold_sec("سلام دوستان!", base_hold_sec=4.5)
+    long_h = compute_reading_hold_sec("امروز می‌خواهیم درباره ساخت سیستم زیرنویس زنده کاملاً آفلاین برای ویدیوهای یوتیوب صحبت کنیم.", base_hold_sec=4.5)
+    assert 2.5 <= short_h < long_h <= 7.5
+    assert compute_reading_hold_sec("جمله نمونه", base_hold_sec=7.0) > short_h
+
+    # 7. Word-by-word reveal locks common prefix and advances smoothly
+    assert _step_word_reveal(["سلام"], ["سلام", "به", "شما"]) == ["سلام", "به"]
+    assert _step_word_reveal(["سلام", "به"], ["سلام", "به", "شما"]) == ["سلام", "به", "شما"]
+    assert _blend_hex("#ffffff", "#000000", 0.5) == "#808080"
 
 
 def test_list_audio_devices_has_wasapi_loopback_on_windows() -> None:
@@ -63,9 +110,32 @@ def test_live_overlay_subprocess_smoke() -> None:
         assert ready_line, f"Overlay produced no ready event; stderr={proc.stderr.read() if proc.stderr else ''}"
         ready = json.loads(ready_line)
         assert ready.get("event") == "ready"
-        proc.stdin.write(json.dumps({"cmd": "config", "config": {"fontSize": 22, "opacity": 0.85, "displayMode": "translated"}}) + "\n")
-        proc.stdin.write(json.dumps({"cmd": "caption", "source": "Live test", "translated": "تست زیرنویس زنده", "partial": False}) + "\n")
-        proc.stdin.write(json.dumps({"cmd": "config", "config": {"displayMode": "bilingual"}}) + "\n")
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "cmd": "config",
+                    "config": {
+                        "fontSize": 22,
+                        "opacity": 0.85,
+                        "displayMode": "translated",
+                        "revealMode": "word",
+                        "holdSec": 3.5,
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "cmd": "stage",
+                    "prev": {"source": "First sentence done.", "translated": "جمله اول تمام شد.", "holdSec": 3.2, "seq": 1},
+                    "active": {"source": "Second sentence live", "translated": "جمله دوم زنده است", "partial": True, "seq": 2},
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.write(json.dumps({"cmd": "config", "config": {"displayMode": "bilingual", "revealMode": "line"}}) + "\n")
         proc.stdin.write(json.dumps({"cmd": "config", "config": {"displayMode": "source"}}) + "\n")
         proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
         proc.stdin.flush()
@@ -122,7 +192,16 @@ def test_live_http_endpoints_and_overlay_config_persistence(tmp_path: Path) -> N
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/live/overlay/config",
-            data=json.dumps({"fontSize": 30, "textColor": "#ffd43b", "clickThrough": True, "displayMode": "translated"}).encode("utf-8"),
+            data=json.dumps(
+                {
+                    "fontSize": 30,
+                    "textColor": "#ffd43b",
+                    "clickThrough": True,
+                    "displayMode": "translated",
+                    "revealMode": "line",
+                    "holdSec": 6.0,
+                }
+            ).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="PUT",
         )
@@ -133,6 +212,8 @@ def test_live_http_endpoints_and_overlay_config_persistence(tmp_path: Path) -> N
             assert updated["overlayConfig"]["clickThrough"] is True
             assert updated["overlayConfig"]["displayMode"] == "translated"
             assert updated["overlayConfig"]["bilingual"] is False
+            assert updated["overlayConfig"]["revealMode"] == "line"
+            assert updated["overlayConfig"]["holdSec"] == 6.0
 
         # Verify persisted in settings.json
         saved_json = json.loads((tmp_path / "data" / "settings.json").read_text(encoding="utf-8"))
@@ -140,6 +221,8 @@ def test_live_http_endpoints_and_overlay_config_persistence(tmp_path: Path) -> N
         assert saved_json["liveOverlay"]["clickThrough"] is True
         assert saved_json["liveOverlay"]["displayMode"] == "translated"
         assert saved_json["liveOverlay"]["bilingual"] is False
+        assert saved_json["liveOverlay"]["revealMode"] == "line"
+        assert saved_json["liveOverlay"]["holdSec"] == 6.0
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live/export.srt") as resp:
             assert resp.status == 200

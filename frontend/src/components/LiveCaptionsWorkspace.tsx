@@ -24,6 +24,8 @@ import type {
   LiveAudioDevice,
   LiveCaptionsSnapshot,
   LiveOverlayConfig,
+  LiveStageSlot,
+  LiveStageState,
   ToneMode,
   TranslationSession,
 } from "@/types";
@@ -108,12 +110,39 @@ const DEFAULT_CFG: LiveOverlayConfig = {
   maxLines: 2,
   bilingual: true,
   displayMode: "bilingual",
+  revealMode: "word",
+  holdSec: 4.5,
   width: 860,
   x: null,
   y: null,
   clickThrough: false,
   autoHideSec: 6,
 };
+
+function computeReadingHoldMs(text: string, baseHoldSec: number): number {
+  const base = Math.max(2.0, Math.min(8.0, Number(baseHoldSec || 4.5)));
+  const chars = text.trim().replace(/\s+/g, " ").length;
+  if (!chars) return Math.round(base * 1000);
+  const scale = base / 4.5;
+  const raw = (1.8 + chars / 18.0) * scale;
+  const lo = Math.max(2.0, base * 0.65);
+  const hi = Math.max(7.5, base * 1.55);
+  return Math.round(Math.max(lo, Math.min(hi, raw)) * 1000);
+}
+
+function stepWordReveal(shown: string[], target: string[], fastCatchup: boolean): string[] {
+  if (!target.length) return [];
+  if (shown.length === target.length && shown.every((w, i) => w === target[i])) return target;
+  let lcp = 0;
+  const lim = Math.min(shown.length, target.length);
+  while (lcp < lim && shown[lcp] === target[lcp]) lcp++;
+  if (lcp === shown.length) {
+    const step = fastCatchup && target.length - shown.length > 5 ? 2 : 1;
+    return target.slice(0, Math.min(target.length, shown.length + step));
+  }
+  if (target.length <= shown.length) return target;
+  return target.slice(0, Math.max(lcp + 1, Math.min(target.length, shown.length)));
+}
 
 interface LiveCaptionsWorkspaceProps {
   sourceLang: string;
@@ -160,8 +189,54 @@ export function LiveCaptionsWorkspace({
   const [overlayCfg, setOverlayCfg] = useState<LiveOverlayConfig>(DEFAULT_CFG);
   const [pipOpen, setPipOpen] = useState(false);
 
+  // 2-line Roll-up Stage state for 1:1 preview & Chrome PiP (mirrors native overlay)
+  const [stagePrev, setStagePrev] = useState<(LiveStageSlot & { expiresAt: number }) | null>(null);
+  const [stageActive, setStageActive] = useState<LiveStageSlot | null>(null);
+  const [shownActiveWords, setShownActiveWords] = useState<string[]>([]);
+  const [prevOpacity, setPrevOpacity] = useState(0);
+
   const pipWindowRef = useRef<Window | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const holdSecRef = useRef<number>(DEFAULT_CFG.holdSec);
+  const revealModeRef = useRef<LiveOverlayConfig["revealMode"]>(DEFAULT_CFG.revealMode);
+
+  useEffect(() => {
+    holdSecRef.current = overlayCfg.holdSec;
+    revealModeRef.current = overlayCfg.revealMode || "word";
+  }, [overlayCfg.holdSec, overlayCfg.revealMode]);
+
+  const applyIncomingStage = (st?: LiveStageState | null) => {
+    if (!st) return;
+    const now = performance.now();
+    if (st.prev && (st.prev.source || st.prev.translated)) {
+      const incomingPrev = st.prev;
+      setStagePrev((cur) => {
+        if (cur && cur.seq === incomingPrev.seq) return cur;
+        const holdMs = incomingPrev.holdSec
+          ? Math.round(incomingPrev.holdSec * 1000)
+          : computeReadingHoldMs(incomingPrev.translated || incomingPrev.source, holdSecRef.current);
+        return { ...incomingPrev, expiresAt: now + Math.max(1800, holdMs) };
+      });
+    } else if (st.prev === null) {
+      setStagePrev(null);
+    }
+
+    if (st.active) {
+      const incomingActive = st.active;
+      if (incomingActive.partial && revealModeRef.current === "line") {
+        return;
+      }
+      setStageActive((cur) => {
+        if (cur && cur.seq !== incomingActive.seq) {
+          setShownActiveWords([]);
+        }
+        return incomingActive;
+      });
+    } else if (st.active === null) {
+      setStageActive(null);
+      setShownActiveWords([]);
+    }
+  };
 
   const srcDir = langDir(sourceLang, catalog);
   const tgtDir = langDir(targetLang, catalog);
@@ -210,6 +285,7 @@ export function LiveCaptionsWorkspace({
           setPartialTgt(String(s.partialTranslated || ""));
           setCues(Array.isArray(s.cues) ? s.cues : []);
           if (s.overlayConfig) setOverlayCfg({ ...DEFAULT_CFG, ...s.overlayConfig });
+          if (s.stage) applyIncomingStage(s.stage);
         } else if (t === "level") {
           setLevel(Number(msg.level || 0));
         } else if (t === "status") {
@@ -220,6 +296,7 @@ export function LiveCaptionsWorkspace({
         } else if (t === "partial") {
           setPartialSrc(String(msg.sourceText || ""));
           setPartialTgt(String(msg.translatedText || ""));
+          if (msg.stage) applyIncomingStage(msg.stage as LiveStageState);
         } else if (t === "commit") {
           const cue = msg.cue as Cue | undefined;
           if (cue) {
@@ -227,10 +304,14 @@ export function LiveCaptionsWorkspace({
           }
           setPartialSrc("");
           setPartialTgt("");
+          if (msg.stage) applyIncomingStage(msg.stage as LiveStageState);
         } else if (t === "cleared") {
           setCues([]);
           setPartialSrc("");
           setPartialTgt("");
+          setStagePrev(null);
+          setStageActive(null);
+          setShownActiveWords([]);
         } else if (t === "overlay_state") {
           setOverlayOpen(Boolean(msg.overlayOpen));
         } else if (t === "overlay_config") {
@@ -260,28 +341,88 @@ export function LiveCaptionsWorkspace({
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [cues.length]);
 
-  // Resolve current primary & secondary display lines according to displayMode
+  // Resolve 2-line Roll-up slots (prev + active + optional bilingual source)
   const displayMode: LiveOverlayConfig["displayMode"] =
     overlayCfg.displayMode || (overlayCfg.bilingual ? "bilingual" : "translated");
-  const lastCue = cues.length > 0 ? cues[cues.length - 1] : null;
-  const latestSrc = partialSrc || lastCue?.sourceText || "";
-  const latestTgt = partialTgt || lastCue?.translatedText || "";
+  const revealMode: LiveOverlayConfig["revealMode"] = overlayCfg.revealMode || "word";
 
-  const displayPrimary =
-    displayMode === "source"
-      ? latestSrc
-      : displayMode === "translated"
-        ? translateEnabled
-          ? latestTgt
-          : latestSrc
-        : (translateEnabled ? latestTgt : latestSrc) || latestSrc;
-  const displaySecondary =
-    displayMode === "bilingual" && translateEnabled && latestSrc && latestSrc !== displayPrimary
-      ? latestSrc
-      : "";
+  const pickSlotText = (slot: { source?: string; translated?: string } | null): string => {
+    if (!slot) return "";
+    const src = (slot.source || "").trim();
+    const tr = (slot.translated || "").trim();
+    if (displayMode === "source" || !translateEnabled) return src;
+    if (displayMode === "translated") return tr;
+    return tr || src;
+  };
+
+  const lastCue = cues.length > 0 ? cues[cues.length - 1] : null;
+  const effectiveActiveSlot: LiveStageSlot | null =
+    stageActive ??
+    (lastCue
+      ? { source: lastCue.sourceText, translated: lastCue.translatedText, partial: false, seq: lastCue.index }
+      : null);
+
+  const targetActiveText = pickSlotText(effectiveActiveSlot);
+  const targetActiveWords = targetActiveText ? targetActiveText.split(/\s+/) : [];
+  const prevDisplayText = pickSlotText(stagePrev);
   const primaryDir = displayMode === "source" || !translateEnabled ? srcDir : tgtDir;
 
-  // Sync live captions & style to Chrome Document Picture-in-Picture window if open
+  // Smooth word-by-word reveal ticker for preview & Chrome PiP
+  useEffect(() => {
+    if (revealMode === "line" || !targetActiveWords.length) {
+      setShownActiveWords(targetActiveWords);
+      return;
+    }
+    const isExactMatch =
+      shownActiveWords.length === targetActiveWords.length &&
+      shownActiveWords.every((w, i) => w === targetActiveWords[i]);
+    if (isExactMatch) return;
+
+    const fastCatchup = !effectiveActiveSlot?.partial;
+    const delayMs = fastCatchup ? 38 : 52;
+    const timer = window.setTimeout(() => {
+      setShownActiveWords((cur) => stepWordReveal(cur, targetActiveWords, fastCatchup));
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetActiveText, revealMode, shownActiveWords, effectiveActiveSlot?.partial]);
+
+  // Smooth fade-out countdown for previous rolled-up line
+  useEffect(() => {
+    if (!stagePrev || !prevDisplayText) {
+      setPrevOpacity(0);
+      return;
+    }
+    const updateFade = () => {
+      const rem = stagePrev.expiresAt - performance.now();
+      if (rem <= 0) {
+        setPrevOpacity(0);
+        setStagePrev(null);
+        return false;
+      }
+      if (rem < 850) {
+        const t = Math.max(0, rem / 850);
+        setPrevOpacity(0.74 * t * t);
+      } else {
+        setPrevOpacity(0.74);
+      }
+      return true;
+    };
+    if (!updateFade()) return;
+    const id = window.setInterval(() => {
+      if (!updateFade()) window.clearInterval(id);
+    }, 60);
+    return () => window.clearInterval(id);
+  }, [stagePrev, prevDisplayText]);
+
+  const displayPrimary = (revealMode === "line" ? targetActiveText : shownActiveWords.join(" ")).trim();
+  const activeSourceRaw = (effectiveActiveSlot?.source || "").trim();
+  const displaySecondary =
+    displayMode === "bilingual" && translateEnabled && activeSourceRaw && activeSourceRaw !== displayPrimary
+      ? activeSourceRaw
+      : "";
+
+  // Sync live 2-line Roll-up captions & fade style to Chrome Document Picture-in-Picture window
   useEffect(() => {
     const win = pipWindowRef.current;
     if (!win || win.closed) {
@@ -290,10 +431,20 @@ export function LiveCaptionsWorkspace({
     }
     const doc = win.document;
     const root = doc.getElementById("pipRoot");
+    const prevEl = doc.getElementById("pipPrev");
     const pri = doc.getElementById("pipPrimary");
     const sec = doc.getElementById("pipSecondary");
     if (root) {
       root.style.background = hexToRgba(overlayCfg.bgColor, overlayCfg.opacity);
+    }
+    if (prevEl) {
+      const showPrev = Boolean(prevDisplayText) && prevOpacity > 0.02;
+      prevEl.textContent = showPrev ? prevDisplayText : "";
+      prevEl.style.display = showPrev ? "block" : "none";
+      prevEl.style.opacity = String(prevOpacity.toFixed(2));
+      prevEl.style.fontSize = `${Math.max(12, Math.round(overlayCfg.fontSize * 0.84))}px`;
+      prevEl.style.color = overlayCfg.textColor;
+      prevEl.setAttribute("dir", primaryDir);
     }
     if (pri) {
       pri.textContent = displayPrimary || "در انتظار دریافت گفتار از صدای سیستم...";
@@ -304,11 +455,11 @@ export function LiveCaptionsWorkspace({
     if (sec) {
       sec.textContent = displayMode === "bilingual" && displaySecondary ? displaySecondary : "";
       sec.style.display = sec.textContent ? "block" : "none";
-      sec.style.fontSize = `${Math.max(12, Math.round(overlayCfg.fontSize * 0.66))}px`;
+      sec.style.fontSize = `${Math.max(12, Math.round(overlayCfg.fontSize * 0.64))}px`;
       sec.style.color = overlayCfg.secondaryColor;
       sec.setAttribute("dir", srcDir);
     }
-  }, [pipOpen, overlayCfg, displayMode, displayPrimary, displaySecondary, primaryDir, srcDir]);
+  }, [pipOpen, overlayCfg, displayMode, prevDisplayText, prevOpacity, displayPrimary, displaySecondary, primaryDir, srcDir]);
 
   const openBrowserPip = async () => {
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
@@ -323,10 +474,10 @@ export function LiveCaptionsWorkspace({
       if (pipApi && typeof pipApi.requestWindow === "function") {
         win = await pipApi.requestWindow({
           width: Math.min(960, Math.max(460, overlayCfg.width)),
-          height: 150,
+          height: 185,
         });
       } else {
-        win = window.open("", "oss_live_pip", `width=${Math.min(960, overlayCfg.width)},height=160,popup=yes`);
+        win = window.open("", "oss_live_pip", `width=${Math.min(960, overlayCfg.width)},height=190,popup=yes`);
       }
       if (!win) {
         onToast("مرورگر بازکردن پنجره شناور را مسدود کرد", "err");
@@ -344,12 +495,13 @@ export function LiveCaptionsWorkspace({
           @font-face { font-family: "VazirmatnFD"; src: url("${window.location.origin}/assets/fonts/Vazirmatn-FD-Bold.ttf") format("truetype"); font-weight: 700; }
           @font-face { font-family: "VazirmatnFD"; src: url("${window.location.origin}/assets/fonts/Vazirmatn-FD-Regular.ttf") format("truetype"); font-weight: 400; }
           html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f0f11; overflow: hidden; font-family: "VazirmatnFD", Tahoma, sans-serif; }
-          #pipRoot { box-sizing: border-box; width: 100%; height: 100%; padding: 14px 20px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; }
+          #pipRoot { box-sizing: border-box; width: 100%; height: 100%; padding: 12px 20px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 5px; text-align: center; }
+          #pipPrev { font-weight: 400; line-height: 1.4; transition: opacity 120ms linear; }
           #pipPrimary { font-weight: 700; line-height: 1.45; }
-          #pipSecondary { font-weight: 400; line-height: 1.4; opacity: 0.92; }
+          #pipSecondary { font-weight: 400; line-height: 1.35; opacity: 0.92; }
         </style>
       `;
-      doc.body.innerHTML = `<div id="pipRoot"><div id="pipPrimary"></div><div id="pipSecondary"></div></div>`;
+      doc.body.innerHTML = `<div id="pipRoot"><div id="pipPrev"></div><div id="pipPrimary"></div><div id="pipSecondary"></div></div>`;
       win.addEventListener("pagehide", () => {
         pipWindowRef.current = null;
         setPipOpen(false);
@@ -825,6 +977,46 @@ export function LiveCaptionsWorkspace({
             </div>
 
             <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">سبک ریتم نمایش:</span>
+              <div className="inline-flex rounded-lg border border-line bg-raised p-0.5">
+                {(
+                  [
+                    { id: "word", label: "کلمه‌به‌کلمه" },
+                    { id: "line", label: "خط‌به‌خط" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => void patchOverlayConfig({ revealMode: opt.id })}
+                    className={`rounded-md px-2.5 py-1 text-[11.5px] font-bold transition-colors ${
+                      revealMode === opt.id
+                        ? "bg-accent text-accentink"
+                        : "text-ink2 hover:text-ink1"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="flex flex-col gap-1">
+              <span className="flex justify-between">
+                <span className="font-semibold">فرصت خواندن خط قبلی (هوشمند)</span>
+                <span className="mono text-ink1">{Number(overlayCfg.holdSec || 4.5).toFixed(1)}s</span>
+              </span>
+              <input
+                type="range"
+                min={2}
+                max={8}
+                step={0.5}
+                value={overlayCfg.holdSec ?? 4.5}
+                onChange={(e) => void patchOverlayConfig({ holdSec: Number(e.target.value) })}
+              />
+            </label>
+
+            <div className="flex items-center justify-between gap-2">
               <span className="font-semibold">حداکثر خط قابل نمایش:</span>
               <div className="flex items-center gap-1.5">
                 {[1, 2, 3].map((n) => (
@@ -857,14 +1049,27 @@ export function LiveCaptionsWorkspace({
               <span>پیش‌نمایش زنده پنجره شناور</span>
             </span>
             <span className="mono text-[11px]">
-              {sourceLang.toUpperCase()} → {targetLang.toUpperCase()} · {mode === "fast" ? "فوق‌سریع" : "پایدار"}
+              {sourceLang.toUpperCase()} → {targetLang.toUpperCase()} · {revealMode === "word" ? "کلمه‌به‌کلمه" : "خط‌به‌خط"} · ماندگاری {Number(overlayCfg.holdSec || 4.5).toFixed(1)}s
             </span>
           </div>
 
           <div
-            className="flex min-h-[104px] w-full flex-col items-center justify-center gap-1.5 rounded-xl border border-linestrong px-5 py-4 text-center transition-colors"
+            className="flex min-h-[124px] w-full flex-col items-center justify-end gap-1.5 rounded-xl border border-linestrong px-5 py-4 text-center transition-colors"
             style={{ backgroundColor: hexToRgba(overlayCfg.bgColor, overlayCfg.opacity) }}
           >
+            {prevDisplayText && prevOpacity > 0.02 && (
+              <div
+                dir={primaryDir}
+                style={{
+                  color: overlayCfg.textColor,
+                  opacity: prevOpacity,
+                  fontSize: `${Math.max(12, Math.round(Math.min(34, overlayCfg.fontSize) * 0.84))}px`,
+                }}
+                className="max-w-full leading-snug transition-opacity duration-150"
+              >
+                {prevDisplayText}
+              </div>
+            )}
             <div
               dir={primaryDir}
               style={{
