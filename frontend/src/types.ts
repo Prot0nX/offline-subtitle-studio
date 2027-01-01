@@ -272,6 +272,7 @@ export interface LiveOverlayConfig {
   opacity: number;
   maxLines: number;
   bilingual: boolean;
+  displayMode: "bilingual" | "translated" | "source";
   width: number;
   x?: number | null;
   y?: number | null;

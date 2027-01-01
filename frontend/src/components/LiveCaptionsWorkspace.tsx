@@ -48,6 +48,7 @@ const OVERLAY_PRESETS: {
       opacity: 0.88,
       maxLines: 2,
       bilingual: true,
+      displayMode: "bilingual",
     },
   },
   {
@@ -62,6 +63,7 @@ const OVERLAY_PRESETS: {
       opacity: 0.92,
       maxLines: 2,
       bilingual: false,
+      displayMode: "translated",
     },
   },
   {
@@ -76,6 +78,7 @@ const OVERLAY_PRESETS: {
       opacity: 0.68,
       maxLines: 2,
       bilingual: true,
+      displayMode: "bilingual",
     },
   },
   {
@@ -90,6 +93,7 @@ const OVERLAY_PRESETS: {
       opacity: 0.96,
       maxLines: 3,
       bilingual: true,
+      displayMode: "bilingual",
     },
   },
 ];
@@ -103,6 +107,7 @@ const DEFAULT_CFG: LiveOverlayConfig = {
   opacity: 0.88,
   maxLines: 2,
   bilingual: true,
+  displayMode: "bilingual",
   width: 860,
   x: null,
   y: null,
@@ -255,18 +260,26 @@ export function LiveCaptionsWorkspace({
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [cues.length]);
 
-  // Resolve current primary & secondary display lines
+  // Resolve current primary & secondary display lines according to displayMode
+  const displayMode: LiveOverlayConfig["displayMode"] =
+    overlayCfg.displayMode || (overlayCfg.bilingual ? "bilingual" : "translated");
   const lastCue = cues.length > 0 ? cues[cues.length - 1] : null;
+  const latestSrc = partialSrc || lastCue?.sourceText || "";
+  const latestTgt = partialTgt || lastCue?.translatedText || "";
+
   const displayPrimary =
-    (translateEnabled ? partialTgt : partialSrc) ||
-    (translateEnabled ? lastCue?.translatedText : lastCue?.sourceText) ||
-    partialSrc ||
-    lastCue?.sourceText ||
-    "";
+    displayMode === "source"
+      ? latestSrc
+      : displayMode === "translated"
+        ? translateEnabled
+          ? latestTgt
+          : latestSrc
+        : (translateEnabled ? latestTgt : latestSrc) || latestSrc;
   const displaySecondary =
-    overlayCfg.bilingual && translateEnabled
-      ? partialSrc || lastCue?.sourceText || ""
+    displayMode === "bilingual" && translateEnabled && latestSrc && latestSrc !== displayPrimary
+      ? latestSrc
       : "";
+  const primaryDir = displayMode === "source" || !translateEnabled ? srcDir : tgtDir;
 
   // Sync live captions & style to Chrome Document Picture-in-Picture window if open
   useEffect(() => {
@@ -286,16 +299,16 @@ export function LiveCaptionsWorkspace({
       pri.textContent = displayPrimary || "در انتظار دریافت گفتار از صدای سیستم...";
       pri.style.fontSize = `${overlayCfg.fontSize}px`;
       pri.style.color = overlayCfg.textColor;
-      pri.setAttribute("dir", translateEnabled ? tgtDir : srcDir);
+      pri.setAttribute("dir", primaryDir);
     }
     if (sec) {
-      sec.textContent = overlayCfg.bilingual && displaySecondary && displaySecondary !== displayPrimary ? displaySecondary : "";
+      sec.textContent = displayMode === "bilingual" && displaySecondary ? displaySecondary : "";
       sec.style.display = sec.textContent ? "block" : "none";
       sec.style.fontSize = `${Math.max(12, Math.round(overlayCfg.fontSize * 0.66))}px`;
       sec.style.color = overlayCfg.secondaryColor;
       sec.setAttribute("dir", srcDir);
     }
-  }, [pipOpen, overlayCfg, displayPrimary, displaySecondary, translateEnabled, srcDir, tgtDir]);
+  }, [pipOpen, overlayCfg, displayMode, displayPrimary, displaySecondary, primaryDir, srcDir]);
 
   const openBrowserPip = async () => {
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
@@ -779,31 +792,56 @@ export function LiveCaptionsWorkspace({
             </label>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[12px]">
-            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink2">
-              <input
-                type="checkbox"
-                checked={overlayCfg.bilingual}
-                onChange={(e) => void patchOverlayConfig({ bilingual: e.target.checked })}
-              />
-              <span>نمایش دوزبانه (اصلی + ترجمه)</span>
-            </label>
-            <div className="flex items-center gap-1.5 text-[11.5px] text-ink2">
-              <span>حداکثر خط:</span>
-              {[1, 2, 3].map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  onClick={() => void patchOverlayConfig({ maxLines: n })}
-                  className={`mono h-6 w-6 rounded border text-[11px] font-bold ${
-                    overlayCfg.maxLines === n
-                      ? "border-accent bg-accent text-accentink"
-                      : "border-line bg-raised text-ink2"
-                  }`}
-                >
-                  {n}
-                </button>
-              ))}
+          <div className="flex flex-col gap-2 text-[11.5px] text-ink2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">حالت نمایش متن:</span>
+              <div className="inline-flex rounded-lg border border-line bg-raised p-0.5">
+                {(
+                  [
+                    { id: "translated", label: "فقط ترجمه" },
+                    { id: "bilingual", label: "دوزبانه" },
+                    { id: "source", label: "فقط اصلی" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      void patchOverlayConfig({
+                        displayMode: opt.id,
+                        bilingual: opt.id === "bilingual",
+                      })
+                    }
+                    className={`rounded-md px-2.5 py-1 text-[11.5px] font-bold transition-colors ${
+                      displayMode === opt.id
+                        ? "bg-accent text-accentink"
+                        : "text-ink2 hover:text-ink1"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">حداکثر خط قابل نمایش:</span>
+              <div className="flex items-center gap-1.5">
+                {[1, 2, 3].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => void patchOverlayConfig({ maxLines: n })}
+                    className={`mono h-6 w-6 rounded border text-[11px] font-bold ${
+                      overlayCfg.maxLines === n
+                        ? "border-accent bg-accent text-accentink"
+                        : "border-line bg-raised text-ink2"
+                    }`}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </section>
@@ -828,7 +866,7 @@ export function LiveCaptionsWorkspace({
             style={{ backgroundColor: hexToRgba(overlayCfg.bgColor, overlayCfg.opacity) }}
           >
             <div
-              dir={translateEnabled ? tgtDir : srcDir}
+              dir={primaryDir}
               style={{
                 color: overlayCfg.textColor,
                 fontSize: `${Math.min(34, overlayCfg.fontSize)}px`,
@@ -837,7 +875,7 @@ export function LiveCaptionsWorkspace({
             >
               {displayPrimary || "ویدیو یا صوتی را در کروم/ویندوز پخش کنید و دکمه «شروع زیرنویس زنده» را بزنید..."}
             </div>
-            {overlayCfg.bilingual && displaySecondary && displaySecondary !== displayPrimary && (
+            {displayMode === "bilingual" && displaySecondary && (
               <div
                 dir={srcDir}
                 style={{
@@ -884,7 +922,7 @@ export function LiveCaptionsWorkspace({
             </button>
 
             <a
-              href={cues.length ? "/api/live/export.srt?mode=translated" : undefined}
+              href={cues.length ? `/api/live/export.srt?mode=${displayMode}` : undefined}
               download="live_captions.srt"
               aria-disabled={!cues.length}
               className={`pressable inline-flex items-center gap-1 rounded-lg border border-linestrong bg-raised px-2.5 py-1 text-[12px] font-semibold text-ink1 hover:bg-hover ${

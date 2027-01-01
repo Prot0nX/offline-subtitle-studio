@@ -63,8 +63,10 @@ def test_live_overlay_subprocess_smoke() -> None:
         assert ready_line, f"Overlay produced no ready event; stderr={proc.stderr.read() if proc.stderr else ''}"
         ready = json.loads(ready_line)
         assert ready.get("event") == "ready"
-        proc.stdin.write(json.dumps({"cmd": "config", "config": {"fontSize": 22, "opacity": 0.85}}) + "\n")
-        proc.stdin.write(json.dumps({"cmd": "caption", "primary": "تست زیرنویس زنده", "secondary": "Live test"}) + "\n")
+        proc.stdin.write(json.dumps({"cmd": "config", "config": {"fontSize": 22, "opacity": 0.85, "displayMode": "translated"}}) + "\n")
+        proc.stdin.write(json.dumps({"cmd": "caption", "source": "Live test", "translated": "تست زیرنویس زنده", "partial": False}) + "\n")
+        proc.stdin.write(json.dumps({"cmd": "config", "config": {"displayMode": "bilingual"}}) + "\n")
+        proc.stdin.write(json.dumps({"cmd": "config", "config": {"displayMode": "source"}}) + "\n")
         proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
         proc.stdin.flush()
         rc = proc.wait(timeout=10)
@@ -120,7 +122,7 @@ def test_live_http_endpoints_and_overlay_config_persistence(tmp_path: Path) -> N
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/live/overlay/config",
-            data=json.dumps({"fontSize": 30, "textColor": "#ffd43b", "clickThrough": True}).encode("utf-8"),
+            data=json.dumps({"fontSize": 30, "textColor": "#ffd43b", "clickThrough": True, "displayMode": "translated"}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="PUT",
         )
@@ -129,11 +131,15 @@ def test_live_http_endpoints_and_overlay_config_persistence(tmp_path: Path) -> N
             assert updated["overlayConfig"]["fontSize"] == 30
             assert updated["overlayConfig"]["textColor"] == "#ffd43b"
             assert updated["overlayConfig"]["clickThrough"] is True
+            assert updated["overlayConfig"]["displayMode"] == "translated"
+            assert updated["overlayConfig"]["bilingual"] is False
 
         # Verify persisted in settings.json
         saved_json = json.loads((tmp_path / "data" / "settings.json").read_text(encoding="utf-8"))
         assert saved_json["liveOverlay"]["fontSize"] == 30
         assert saved_json["liveOverlay"]["clickThrough"] is True
+        assert saved_json["liveOverlay"]["displayMode"] == "translated"
+        assert saved_json["liveOverlay"]["bilingual"] is False
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live/export.srt") as resp:
             assert resp.status == 200

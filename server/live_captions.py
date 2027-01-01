@@ -309,7 +309,13 @@ class LiveCaptionsManager:
     def _load_overlay_config(self) -> dict[str, Any]:
         saved = self.settings.load()
         raw = saved.get("liveOverlay") if isinstance(saved.get("liveOverlay"), dict) else {}
-        return {**DEFAULT_OVERLAY_CONFIG, **raw}
+        merged = {**DEFAULT_OVERLAY_CONFIG, **raw}
+        if "displayMode" not in raw and "bilingual" in raw:
+            merged["displayMode"] = "bilingual" if raw.get("bilingual") else "translated"
+        if merged.get("displayMode") not in ("translated", "bilingual", "source"):
+            merged["displayMode"] = "bilingual" if merged.get("bilingual", True) else "translated"
+        merged["bilingual"] = merged["displayMode"] == "bilingual"
+        return merged
 
     def _save_overlay_config(self) -> None:
         try:
@@ -454,6 +460,20 @@ class LiveCaptionsManager:
 
         threading.Thread(target=_watch_overlay, daemon=True).start()
         self._send_overlay({"cmd": "config", "config": cfg_copy})
+        with self._lock:
+            cur_src = self._partial_src or (self._cues[-1]["sourceText"] if self._cues else "")
+            cur_tgt = self._partial_tgt or (self._cues[-1]["translatedText"] if self._cues else "")
+        if cur_src or cur_tgt:
+            self._send_overlay(
+                {
+                    "cmd": "caption",
+                    "source": cur_src,
+                    "translated": cur_tgt,
+                    "primary": cur_tgt or cur_src,
+                    "secondary": cur_src if (cur_tgt and cur_src != cur_tgt) else "",
+                    "partial": bool(self._partial_src),
+                }
+            )
         self._broadcast({"type": "overlay_state", "overlayOpen": True})
         return self.snapshot()
 
@@ -483,6 +503,13 @@ class LiveCaptionsManager:
     def update_overlay_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         allowed = set(DEFAULT_OVERLAY_CONFIG.keys())
         clean = {k: v for k, v in (patch or {}).items() if k in allowed}
+        if "displayMode" in clean:
+            dm = str(clean["displayMode"] or "").strip().lower()
+            clean["displayMode"] = dm if dm in ("translated", "bilingual", "source") else "bilingual"
+            clean["bilingual"] = clean["displayMode"] == "bilingual"
+        elif "bilingual" in clean:
+            clean["bilingual"] = bool(clean["bilingual"])
+            clean["displayMode"] = "bilingual" if clean["bilingual"] else "translated"
         with self._lock:
             self._overlay_config.update(clean)
             cfg_copy = dict(self._overlay_config)
@@ -955,10 +982,20 @@ class LiveCaptionsManager:
                         "translatedText": tgt_txt,
                     }
                 )
-                primary = tgt_txt if (tr_enabled and tgt_txt) else src_txt
-                secondary = src_txt if (tr_enabled and tgt_txt and src_txt != tgt_txt) else ""
-                if primary:
-                    self._send_overlay({"cmd": "caption", "primary": primary, "secondary": secondary, "partial": True})
+                tr_out = tgt_txt if tr_enabled else src_txt
+                primary = tr_out if tr_out else src_txt
+                secondary = src_txt if (tr_enabled and tr_out and src_txt != tr_out) else ""
+                if src_txt or tr_out:
+                    self._send_overlay(
+                        {
+                            "cmd": "caption",
+                            "source": src_txt,
+                            "translated": tr_out,
+                            "primary": primary,
+                            "secondary": secondary,
+                            "partial": True,
+                        }
+                    )
 
             elif kind == "commit":
                 tgt_txt = (
@@ -988,8 +1025,17 @@ class LiveCaptionsManager:
                 self._broadcast({"type": "commit", "cue": cue, "totalCues": idx})
                 primary = tgt_txt if (tr_enabled and tgt_txt) else src_txt
                 secondary = src_txt if (tr_enabled and tgt_txt and src_txt != tgt_txt) else ""
-                if primary:
-                    self._send_overlay({"cmd": "caption", "primary": primary, "secondary": secondary, "partial": False})
+                if src_txt or tgt_txt:
+                    self._send_overlay(
+                        {
+                            "cmd": "caption",
+                            "source": src_txt,
+                            "translated": tgt_txt,
+                            "primary": primary,
+                            "secondary": secondary,
+                            "partial": False,
+                        }
+                    )
 
     def _fail_runtime(self, message: str) -> None:
         with self._lock:

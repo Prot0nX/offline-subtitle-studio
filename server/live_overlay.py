@@ -26,6 +26,7 @@ DEFAULT_OVERLAY_CONFIG: dict[str, Any] = {
     "opacity": 0.88,
     "maxLines": 2,
     "bilingual": True,
+    "displayMode": "bilingual",
     "width": 860,
     "x": None,
     "y": None,
@@ -79,6 +80,13 @@ def _load_private_fonts(fonts_dir: Path) -> bool:
 
 def _is_rtl_text(text: str) -> bool:
     return any("\u0600" <= ch <= "\u06FF" or "\u0750" <= ch <= "\u077F" for ch in text)
+
+
+def _resolve_display_mode(cfg: dict[str, Any]) -> str:
+    dm = str(cfg.get("displayMode") or "").strip().lower()
+    if dm in ("translated", "bilingual", "source"):
+        return dm
+    return "bilingual" if cfg.get("bilingual", True) else "translated"
 
 
 def _format_display_text(text: str, max_lines: int) -> str:
@@ -152,6 +160,8 @@ def run_overlay_app() -> None:
     screen_h = root.winfo_screenheight()
 
     state = {
+        "source": "Live System Audio Captions — Drag to move · Ctrl+Shift+L to lock",
+        "translated": "آمادهٔ دریافت صدای سیستم...",
         "primary": "آمادهٔ دریافت صدای سیستم...",
         "secondary": "Live System Audio Captions — Drag to move · Ctrl+Shift+L to lock",
         "is_partial": False,
@@ -243,6 +253,18 @@ def run_overlay_app() -> None:
             y = max(0, min(screen_h - 60, int(y)))
         root.geometry(f"{w}x{req_h}+{x}+{y}")
 
+    def _resolve_caption_lines() -> tuple[str, str]:
+        dm = _resolve_display_mode(cfg)
+        src = str(state.get("source") or "").strip()
+        tr = str(state.get("translated") or "").strip()
+        if dm == "translated":
+            return tr, ""
+        if dm == "source":
+            return src, ""
+        pri = tr or src
+        sec = src if (tr and src and src != tr) else ""
+        return pri, sec
+
     def _apply_style() -> None:
         bg = str(cfg.get("bgColor") or "#0f0f11")
         fg = str(cfg.get("textColor") or "#ffffff")
@@ -251,7 +273,13 @@ def run_overlay_app() -> None:
         sec_size = max(10, int(round(fsize * 0.64)))
         op = max(0.25, min(1.0, float(cfg.get("opacity", 0.88))))
         locked = bool(cfg.get("clickThrough", False))
-        bilingual = bool(cfg.get("bilingual", True))
+        dm = _resolve_display_mode(cfg)
+        bilingual = dm == "bilingual"
+
+        state["primary"], state["secondary"] = _resolve_caption_lines()
+        max_lines = max(1, min(3, int(cfg.get("maxLines") or 2)))
+        p_txt = _format_display_text(state["primary"], max_lines)
+        s_txt = _format_display_text(state["secondary"], max(1, max_lines - 1)) if bilingual else ""
 
         container.configure(bg=bg, highlightbackground="#fdbc00" if locked else "#2e3138")
         grip_row.configure(bg=bg)
@@ -261,10 +289,10 @@ def run_overlay_app() -> None:
             fg="#fdbc00" if locked else "#8c939f",
         )
         close_lbl.configure(bg=bg)
-        primary_lbl.configure(bg=bg, fg=fg, font=(font_family, fsize, "bold"))
-        secondary_lbl.configure(bg=bg, fg=sec_fg, font=(font_family, sec_size))
+        primary_lbl.configure(bg=bg, fg=fg, font=(font_family, fsize, "bold"), text=p_txt or " ")
+        secondary_lbl.configure(bg=bg, fg=sec_fg, font=(font_family, sec_size), text=s_txt)
 
-        if bilingual and state["secondary"]:
+        if bilingual and s_txt:
             if not secondary_lbl.winfo_ismapped():
                 secondary_lbl.pack(fill="x", pady=(0, 8))
         else:
@@ -279,7 +307,8 @@ def run_overlay_app() -> None:
 
     def _refresh_text() -> None:
         max_lines = max(1, min(3, int(cfg.get("maxLines") or 2)))
-        bilingual = bool(cfg.get("bilingual", True))
+        bilingual = _resolve_display_mode(cfg) == "bilingual"
+        state["primary"], state["secondary"] = _resolve_caption_lines()
         p_txt = _format_display_text(state["primary"], max_lines)
         s_txt = _format_display_text(state["secondary"], max(1, max_lines - 1)) if bilingual else ""
 
@@ -376,12 +405,23 @@ def run_overlay_app() -> None:
                     cfg.update(item.get("config") or {})
                     _apply_style()
                 elif cmd == "caption":
-                    state["primary"] = str(item.get("primary") or "")
-                    state["secondary"] = str(item.get("secondary") or "")
+                    if "source" in item or "translated" in item:
+                        src_in = str(item.get("source") or "")
+                        tr_in = str(item.get("translated") or "")
+                        state["source"] = src_in
+                        if tr_in or not item.get("partial"):
+                            state["translated"] = tr_in
+                    else:
+                        state["translated"] = str(item.get("primary") or "")
+                        state["source"] = str(item.get("secondary") or "")
+                    state["primary"], state["secondary"] = _resolve_caption_lines()
                     state["is_partial"] = bool(item.get("partial", False))
-                    state["last_text_ts"] = time.monotonic()
-                    _refresh_text()
+                    if state["primary"] or state["secondary"]:
+                        state["last_text_ts"] = time.monotonic()
+                        _refresh_text()
                 elif cmd == "clear":
+                    state["source"] = ""
+                    state["translated"] = ""
                     state["primary"] = ""
                     state["secondary"] = ""
                     _refresh_text()
